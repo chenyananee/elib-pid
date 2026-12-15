@@ -2,254 +2,319 @@
 
 # elib-pid
 
-嵌入式 PID 控制库：位置式 + 增量式双模式。C99、零动态内存、无全局状态、
-值类型可配置（float 默认，可覆盖为定点）。
+树状结构的嵌入式 PID 控制库：单环 PID 是一棵只有一个节点的树，多级串级/并列内环通过父子链接组成森林。C99、零动态内存、无全局状态、值类型可配置（默认 float）。
+
+当前版本：**3.0.0**（`ELIB_PID_VERSION`）。
 
 ## 特性
 
-- **两种模式独立实现**：位置式（积分分离 + 双抗饱和）与增量式
-  （天然抗饱和 + 增量限幅），可按需只编译其一
-- **微分先行可切换**：D 项可对测量值微分（工程默认，设定值跳变无踢冲）
-  或对误差微分（经典形），一个参数运行时切换
-- **种子步**：init/reset 后首步 D 恒 0——没有"凭空微分"的开机冲量，
-  用户微分滤波器状态也不被搅动
-- **不完全微分**：微分滤波回调（如一阶低通）直通注册
-- **配置即校验**：一切文档化的非法参数在 init 与运行时更新**都被拒绝**
-  （增量限幅两零拒绝、抗饱和位掩码超界拒绝、参数交叉校验双向齐全）
-- **死区 / 输出限幅 / 增量限幅**：庭院三件套，两模式共用一套参数结构
-- **零动态内存**：ctx 全部由用户静态分配
+- **统一 PID 节点**：位置式/增量式由配置里的 `mode` 选择，不再是两套类型和 API
+- **树拓扑**：每个节点有父链接和子链表；单环、串联、一个外环带多个并列内环都用同一套结构
+- **按节点调度**：每个节点自己的 `dt`、自己的测量值；应用按各自周期调用 `compute`，库不持有定时器
+- **零动态内存 / 无全局状态**：节点、配置、用户状态全部由调用者静态分配
+- **通用节点接口**：任意用户算法通过一个 `compute` 回调挂进树；库只实现 PID，不实现模糊/前馈算法
+- **前馈替代输出**：`set_feedforward` 保存用户算好的替代值，`set_output_source` 选择输出 PID 还是该值；替代模式冻结 PID 状态并绕过父设定值要求
+- **轻量调参**：`set_gains` 只改 `kp/ki/kd`，模糊整定不必每周期持有完整配置；`set_config` 做全量配置和校验
+- **配置即校验**：文档化的非法参数在 init 与运行时更新都会被拒绝
+- **微分先行可切换、种子步、不完全微分**：保留位置式/增量式两套算法
+- **死区 / 输出限幅 / 增量限幅 / 抗饱和**：位置式支持 `CLAMP` 与 `CONDITION` 组合
 
-## 数学
+## 数学模型
 
-误差 `e(k) = setpoint − measurement`，先过门式**死区**（|e| ≤ dead_zone
-时 e 记 0，dead_zone=0 关闭）。
+误差 `e(k) = setpoint − measurement`，先过门式死区（`|e| <= dead_zone` 时记为 0）。
 
 ### 位置式
 
-```
-u(k) = kp·e            （P 项恒对误差）
-     + ki·Σe·dt        （积分；分离阈值 |e| > sep 时停积）
-     + kd·D            （kd ≠ 0 时）
-
-D 原始项：
-    error 形 :  d_raw  = (e(k) − e(k−1)) / dt
-    measure 形: d_raw  = (m(k−1) − m(k)) / dt
-    首步     :  D = 0（种子步）
-
-抗饱和（可叠加）：
-    CLAMP    : 积分事后钳到 [integral_min, integral_max]
-    CONDITION: 未钳输出越 [out_min, out_max] 时回滚本次积分
-输出 = clamp(u, out_min, out_max)
+```text
+u(k) = kp*e + ki*Σe*dt + kd*D
+D: error 形 d_raw = (e(k) − e(k−1))/dt
+   measure 形 d_raw = (m(k−1) − m(k))/dt
+   首步 D = 0（种子步）
+抗饱和:
+   CLAMP:     积分钳到 [integral_min, integral_max]
+   CONDITION: 未钳输出越 [out_min, out_max] 时回滚本次积分
+output = clamp(u, out_min, out_max)
 ```
 
 ### 增量式
 
-```
-Δu = kp·(e(k) − e(k−1))                 （P 项恒误差形）
-   + ki·e(k)·dt
-   + kd·D
-
-D 原始项：
-    error 形 :  d_raw = (e(k) − 2e(k−1) + e(k−2)) / dt
-    measure 形: d_raw = (2m(k−1) − m(k) − m(k−2)) / dt
-    首步     :  D = 0（种子步）
-
+```text
+Δu = kp*(e(k) − e(k−1)) + ki*e(k)*dt + kd*D
+D: error 形 d_raw = (e(k) − 2e(k−1) + e(k−2))/dt
+   measure 形 d_raw = (2m(k−1) − m(k) − m(k−2))/dt
+   首步 D = 0
 Δu 钳至 [delta_min, delta_max]
-输出 = clamp(u(k−1) + Δu, out_min, out_max)   ← 钳后值回作 u(k−1)，天然抗饱和
+输出 = clamp(u(k−1) + Δu, out_min, out_max)
 ```
 
-I 项乘 dt / D 项除 dt 是刻意的量纲一致化：三个增益同为"每秒"量纲，
-不同 dt 下参数迁移只改 dt 一项。
+I 项乘 dt、D 项除 dt 是刻意的量纲一致化；每个节点使用自己的 `dt`。
 
-## 参数
+### 前馈替代输出
 
-```c
-elib_pid_params_t params = {
-    .kp = 1.0f,            /* 比例增益 */
-    .ki = 1.0f,            /* 积分增益 */
-    .kd = 0.1f,            /* 微分增益 */
-    .dt = 0.1f,            /* 控制周期，必须 > 0 */
-    .dead_zone = 10.0f,    /* 死区宽度，>=0，对称；0 = 关闭 */
-    .out_min = 0.0f,       /* 输出下限 */
-    .out_max = 4000.0f,    /* 输出上限，必须 > out_min */
-    .delta_min = -500.0f,  /* 增量式专用：单步负增量下限 */
-    .delta_max = 500.0f,   /* 增量式专用：单步正增量上限 */
-    .d_on_meas = 1,        /* 1 = 微分先行（推荐），0 = 对误差微分 */
-    .d_filter_fn = NULL,   /* 微分滤波回调，NULL = 不滤波 */
-    .d_filter_ctx = NULL,  /* 微分滤波用户上下文 */
-};
+```text
+source == ELIB_PID_OUTPUT_FEEDFORWARD:
+    output = clamp(feedforward, out_min, out_max)
+    PID 的 P/I/D、积分、历史状态全部不变（冻结）
 ```
 
-**delta 字段防线**（增量式专用，位置式忽略）：
-
-- 两值同为 0 → **init 与 set_params 都拒绝**——`clamp(Δu, 0, 0)` 会把
-  控制器钉死在零输出且无任何报错，这是本库存在的理由之一
-- 禁用单步限幅请写显式大值（如 `±FLT_MAX`）
-- 交叉（min > max）在 init 与运行时更新通通拒绝
+替代值不是“加到 PID 上”的前馈，而是**替换** PID 输出。
 
 ## 快速上手
 
-### 位置式
+### 单个位置式 PID
 
 ```c
-elib_pid_pos_ctx_t ctx;
-elib_pid_pos_init(&ctx, &params,
-                  -50.0f, 50.0f,      /* 积分限幅 */
-                  10.0f,              /* 积分分离阈值 */
-                  ELIB_PID_POS_AW_CLAMP | ELIB_PID_POS_AW_CONDITION);
+#include "elib_pid.h"
 
-elib_pid_val_t output;
-elib_pid_pos_compute(&ctx, setpoint, measurement, &output);
-```
-
-### 增量式
-
-```c
-elib_pid_inc_ctx_t ctx;
-elib_pid_inc_init(&ctx, &params);
-
-elib_pid_val_t output;
-elib_pid_inc_compute(&ctx, setpoint, measurement, &output);
-```
-
-### 不完全微分（一阶低通示例）
-
-```c
-static elib_pid_val_t my_d_filter(elib_pid_val_t raw_d, elib_pid_val_t dt,
-                                  void *user_ctx) {
-    static float alpha = 0.1f;
-    float *prev = user_ctx;
-    *prev = alpha * raw_d + (1.0f - alpha) * (*prev);
-    return *prev;
-}
-
-float filter_state = 0.0f;
-params.d_filter_fn = my_d_filter;
-params.d_filter_ctx = &filter_state;
-```
-
-种子步不进滤波器——滤波器状态不会在开机瞬间被一个 0 拖歪
-（测试集里有 counter 断言：首步 filter_calls == 0）。
-
-### 运行时更新参数（模糊 PID）
-
-```c
-elib_pid_params_t new_params = params;
-new_params.kp = fuzzy_kp;
-new_params.ki = fuzzy_ki;
-new_params.kd = fuzzy_kd;
-
-elib_pid_pos_set_params(&ctx, &new_params);   /* 全量校验再拷入 */
-```
-
-切换 `d_on_meas` 方向后建议紧跟一次 `reset`（两种模式的历史序列
-含义不同）。
-
-### 电机转速闭环（参数经数值镜像验证收敛）
-
-目标：转速收敛到设定值 ±10 内；PWM 0–4000、100ms 周期、单步限幅 ±500。
-
-```c
-elib_pid_params_t params = {
-    .kp = 1.0f,
-    .ki = 1.0f,
-    .kd = 0.1f,
-    .dt = 0.1f,
-    .dead_zone = 10.0f,      /* |e| ≤ 10 停止调整，避免抖动 */
-    .out_min = 0.0f,
-    .out_max = 4000.0f,
-    .delta_min = -500.0f,    /* 单步限幅 = 斜率限制 */
-    .delta_max = 500.0f,
-    .d_on_meas = 1,          /* 微分先行 */
-    .d_filter_fn = NULL,
-    .d_filter_ctx = NULL,
+elib_pid_t pid;
+elib_pid_config_t cfg = {
+    .mode = ELIB_PID_MODE_POSITION,
+    .kp = 1.0f, .ki = 0.1f, .kd = 0.0f,
+    .dt = 0.001f,
+    .out_min = -1000.0f, .out_max = 1000.0f,
+    .integral_min = -500.0f, .integral_max = 500.0f,
 };
 
-elib_pid_inc_ctx_t ctx;
-elib_pid_inc_init(&ctx, &params);
+elib_pid_init(&pid, &cfg);                        /* 一次性配置 */
+elib_ctrl_set_setpoint(&pid.node, 1000.0f);       /* root 的外部设定值 */
 
-while (1) {
-    elib_pid_val_t pid_out;
-    elib_pid_inc_compute(&ctx, setpoint, speed, &pid_out);
-    set_pwm((uint16_t)pid_out);
-    speed = read_encoder_speed();
-    delay_ms(100);
-}
+elib_pid_val_t out;
+elib_pid_compute(&pid, position_measurement(), &out);
 ```
 
-> 参数组的讲究：`kp` 过大配同等强弱的单步限幅时，一推一停会形成
-> 极限环（设定值永远近不了身，误差停在数百量级不动）。上面这组
-> （kp=1, ki=1, kd=0.1, dead_zone=10, d_on_meas=1）经 Python 数值镜像
-> 逐步复算：2000 步终值误差 ±0.1 量级，无抖振。经验法则：**ki 提供
-> 静差消除的主力，kp 只做快速响应，kd 别盖过 ki 的步进量**。
+### 单个增量式 PID（电机速度环）
 
-## 语义备忘（踩坑位）
+```c
+elib_pid_t speed;
+elib_pid_config_t cfg = {
+    .mode = ELIB_PID_MODE_INCREMENTAL,
+    .kp = 1.0f, .ki = 1.0f, .kd = 0.1f,
+    .dt = 0.1f,
+    .dead_zone = 10.0f,
+    .out_min = 0.0f, .out_max = 4000.0f,
+    .delta_min = -500.0f, .delta_max = 500.0f,
+    .d_on_meas = 1,
+};
 
-- **增量式 reset 后输出从 0 起步**：要"从当前输出无缝续跑"就别 reset，
-  normal 运行中参数更新不影响 u(k−1)
-- **位置式换设定值的 kick 只存在于 error 形**：`d_on_meas = 1` 时
-  D 项对测量值微分，设定值怎么跳 D 都不动（但 P 项照常响应——那是
-  快速性，不是缺陷）
-- **门式死区在增量式的边缘**：误差进出死区瞬间 e 的历史在 0 与非零间
-  跳变，P 项产生一次性反向突冲，由单步限幅兜底，属预期行为
-- **I/D 量纲**：库内 ki 按 `ki·e·dt`、kd 按 `kd·Δe/dt` 使用——若你从
-  别处搬来的参数按教科书增量式（无 dt）整定，需先换算
+elib_pid_init(&speed, &cfg);
+elib_ctrl_set_setpoint(&speed.node, 1000.0f);
+elib_pid_compute(&speed, encoder_speed(), &pwm);
+```
 
-## API
+## 树与串级
 
-统一错误码：`ELIB_PID_OK / ELIB_PID_ERR_INVALID_PARAM /
-ELIB_PID_ERR_NOT_INITIALIZED`，两模式共用。
+### 两级串级：外环速度，内环电流
 
-| 位置式 | 增量式 |
-|--------|--------|
-| `elib_pid_pos_init(ctx, params, int_min, int_max, sep, aw_mode)` | `elib_pid_inc_init(ctx, params)` |
-| `elib_pid_pos_deinit(ctx)` | `elib_pid_inc_deinit(ctx)` |
-| `elib_pid_pos_reset(ctx)` | `elib_pid_inc_reset(ctx)` |
-| `elib_pid_pos_set_params(ctx, params)` | `elib_pid_inc_set_params(ctx, params)` |
-| `elib_pid_pos_compute(ctx, sp, m, &out)` | `elib_pid_inc_compute(ctx, sp, m, &out)` |
+```c
+elib_pid_t speed, current;
+/* 初始化两个节点，各自填写自己的 dt / 限幅 / 增益 */
 
-抗饱和位掩码（两常量，可叠加）：`ELIB_PID_POS_AW_CLAMP` /
-`ELIB_PID_POS_AW_CONDITION`；值域外的位一律拒绝。
+elib_ctrl_attach(&speed.node, &current.node);
+elib_ctrl_set_setpoint(&speed.node, 1000.0f);
 
-值类型：`ELIB_PID_VAL_T` 默认 `float`，`-D` 覆盖即可换定点/双精度
-（库内只用四则运算与比较，无需函数桩）。
+/* 启动前让外环先算一拍，保证链路有有效输出 */
+elib_pid_val_t u_speed;
+elib_pid_compute(&speed, encoder_speed(), &u_speed);
 
-## 构建
+/* 之后内环可以按更高频率运行，自动读 speed.last_output 作为设定值 */
+elib_pid_val_t pwm;
+elib_pid_compute(&current, phase_current(), &pwm);
+```
 
-无构建系统，将 `include/` 加入头文件路径、`src/` 加入工程：
+- 只有 root 需要外部设定值；子节点的有效设定值自动取 `parent->last_output`；
+- 父节点没有有效输出（还没算过或被 reset）时，子节点返回 `ELIB_PID_ERR_NOT_READY`，不会拿 0 或旧值静默继续；
+- 输出的 0 是合法输出，只要父节点算过；
+- 内环在启动时先运行之前，必须先让外环至少 `compute` 一次，或使用下面的前馈替代输出启动。
+
+### 一个外环多个并列内环
+
+```c
+elib_ctrl_attach(&speed.node, &current_a.node);
+elib_ctrl_attach(&speed.node, &current_b.node);
+```
+
+父节点的输出会广播给所有子节点；每个子节点用自己的测量值和自己的 `dt`/周期。某个内环若要有自己独立的设定值（例如 FOC 的 d 轴），就不要挂到外环下，把它作为独立 root 并用 `elib_ctrl_set_setpoint()` 设值。
+
+## 前馈替代输出（开环启动/手动）
+
+用户自己算好替代值，保存后切换输出源：
+
+```c
+elib_pid_set_feedforward(&current, startup_current);   /* 一直保持，直到再次修改 */
+elib_pid_set_output_source(&current, ELIB_PID_OUTPUT_FEEDFORWARD);
+
+/* 此时不要求速度外环先算过，电流节点直接输出 startup_current */
+elib_pid_val_t pwm;
+elib_pid_compute(&current, phase_current(), &pwm);
+
+/* 速度外环就绪后 */
+elib_ctrl_set_setpoint(&speed.node, 1000.0f);
+elib_pid_val_t u;
+elib_pid_compute(&speed, encoder_speed(), &u);
+
+elib_pid_set_output_source(&current, ELIB_PID_OUTPUT_PID);
+elib_pid_compute(&current, phase_current(), &pwm);
+```
+
+约定：
+
+- `set_feedforward` 只保存值，不会清掉；`set_output_source` 只切换来源，不会改值；
+- PID 模式下 `feedforward` 不参与计算；FF 模式下不使用父设定值、不更新 PID 状态；
+- 切换来源会清掉节点的 `has_output`，直到下一次成功计算；
+- FF 模式切回 PID 时，父节点必须已有有效输出，否则返回 `NOT_READY`；
+- 替代值仍然受 `out_min/out_max` 限幅，`saturated` 正常上报；
+- 不做自动无扰切换；需要时由用户 reset 或在外环输出已对齐后切换。
+
+## 模糊整定与自定义算法
+
+### 模糊整定 PID（库外算法）
+
+```c
+/* 用户自己的模糊规则，在 PID 计算前执行 */
+fuzzy_update(error, delta_error, &kp, &ki, &kd);
+elib_pid_set_gains(&pid, kp, ki, kd);
+elib_pid_compute(&pid, measurement, &out);
+```
+
+库只做三件事：保存增益、做校验（`set_config`）、计算。没有 PID 钩子、没有模糊字段。
+
+### 自定义节点（模糊控制器/前馈环节等）
+
+通用节点通过一个回调进入树：
+
+```c
+typedef struct {
+    elib_ctrl_node_t node;
+    /* 用户状态/额外输入 */
+} my_node_t;
+
+static elib_pid_err_t my_compute(elib_ctrl_node_t *node,
+                                 elib_pid_val_t setpoint,
+                                 elib_pid_val_t measurement,
+                                 elib_pid_val_t *output)
+{
+    my_node_t *m = (my_node_t *)node->ctx;
+    (void)setpoint; (void)measurement;
+    *output = m->user_result;
+    return ELIB_PID_OK;
+}
+
+my_node_t my;
+elib_ctrl_init(&my.node, my_compute, &my);
+/* 作为 root 设 setpoint，或 attach 到父节点下面 */
+```
+
+- 自定义节点同样只有一个标量输出，额外输入/状态放自己的 `ctx`，多输出走用户自己的 sideband；
+- `requires_parent` 默认为 1；若该节点不依赖父设定值但又要留在树上，可显式清 0；否则直接做成 root；
+- 自定义节点的 reset 由用户自己管理；库只提供计算/拓扑；
+- 一个节点只有一个 parent，不支持多 parent 的求和 DAG；需要混合多个信号时在用户节点内部完成。
+
+## 配置与校验
+
+```c
+typedef struct {
+    elib_pid_mode_t mode;
+
+    elib_pid_val_t kp, ki, kd, dt;
+    elib_pid_val_t dead_zone;
+    elib_pid_val_t out_min, out_max;
+
+    elib_pid_val_t delta_min, delta_max;     /* 增量式 */
+    elib_pid_val_t integral_min, integral_max; /* 位置式 */
+    elib_pid_val_t integral_sep_threshold;   /* 位置式 */
+    uint8_t anti_windup;                     /* 位置式 */
+
+    uint8_t d_on_meas;
+    elib_pid_d_filter_fn d_filter_fn;
+    void *d_filter_ctx;
+} elib_pid_config_t;
+```
+
+总是校验：`mode`、`dt > 0`、`out_min < out_max`、`dead_zone >= 0`、抗饱和位只含定义位。
+
+位置式额外校验：`integral_min < integral_max`、`integral_sep_threshold >= 0`。增量字段忽略。
+
+增量式额外校验：`delta_min <= delta_max`，且两值不能同时为 0（否则输出永久钉死）；位置字段忽略。
+
+- `set_config` 全量校验并替换配置；不允许运行时改变 `mode`；不重置 PID 状态、前馈值和输出来源；
+- `set_gains` 只改 `kp/ki/kd`，不校验、不重置状态；
+- `reset` 清 PID 状态和输出有效性，但保留配置、前馈值、输出来源；
+- `init` 重新设置全部状态并默认选择 PID 输出源。
+
+## 核心 API
+
+### 通用节点/树
+
+| API | 说明 |
+|-----|------|
+| `elib_ctrl_init(node, compute, ctx)` | 初始化通用节点；`requires_parent` 默认 1 |
+| `elib_ctrl_attach(parent, child)` | 把 child 挂到 parent 子链表末尾；拒绝自环、环和已挂节点 |
+| `elib_ctrl_detach(child)` | 摘掉 child 的父链接，child 变成 root |
+| `elib_ctrl_splice_out(node)` | 删除 node 这一级：它的孩子重挂到 node 的 parent（node 是 root 时孩子变成 root） |
+| `elib_ctrl_set_setpoint(node, sp)` | 仅 root 可设；子节点返回 `NOT_ROOT` |
+| `elib_ctrl_compute(node, measurement, output)` | 解析设定值、检查父输出、调用 `compute` 回调、维护 `has_output` |
+
+`elib_ctrl_node_t` 里的 `setpoint`、`last_output`、`saturated`、`has_output`、`requires_parent` 是公共状态；`parent/first_child/next_sibling` 组成树；`compute`/`ctx` 是节点实现。
+
+### PID
+
+| API | 说明 |
+|-----|------|
+| `elib_pid_init(pid, cfg)` | 校验配置、初始化节点和 PID 状态，默认来源 PID |
+| `elib_pid_deinit(pid)` | 标记未初始化；不改树链接 |
+| `elib_pid_reset(pid)` | 清 PID 状态和输出有效性；保留配置/FF/来源 |
+| `elib_pid_set_config(pid, cfg)` | 全量更新配置；拒绝 mode 改变 |
+| `elib_pid_set_gains(pid, kp, ki, kd)` | 只更新增益 |
+| `elib_pid_set_feedforward(pid, ff)` | 保存持久的替代输出值 |
+| `elib_pid_set_output_source(pid, source)` | 在 PID 与 FF 替代输出间切换 |
+| `elib_pid_compute(pid, measurement, output)` | 执行一步；PID 模式检查父输出，FF 模式不需要父输出 |
+
+错误码：`ELIB_PID_OK`、`ELIB_PID_ERR_INVALID_PARAM`、`ELIB_PID_ERR_NOT_INITIALIZED`、`ELIB_PID_ERR_NOT_READY`、`ELIB_PID_ERR_NOT_ROOT`。
+
+## 行为约定
+
+- **单环就是单节点树**：根节点没有 parent；用 `elib_ctrl_set_setpoint(&pid.node, sp)` 设外部设定值；
+- **子节点设定值**：始终来自 `parent->last_output`，子节点自己的 `setpoint` 不用，设了会返回 `NOT_ROOT`；
+- **父子有效性**：`requires_parent == 1` 且 parent 无 `has_output` 时返回 `NOT_READY`，任何 compute 失败都会清掉该节点的 `has_output`；
+- **饱和标记**：`saturated` 表示最近一次输出被限幅的方向（-1 低限、0 未限幅、+1 高限）；库不会根据它自动冻结父节点，是否使用由应用/自定义节点决定；
+- **多速率**：库不调度；外环低频、内环高频分别调用即可。内环先启动前必须让外环算过一次，或使用 FF 替代输出；
+- **并列内环**：父输出广播给全部孩子；要不同设定值就让对应节点独立成 root，或在用户节点里自行变换；
+- **没有树级 compute**：不存在一次调用递归算完整棵树的接口；每个节点由应用按周期调用；
+- **FF 状态**：FF 模式冻结 PID 状态；切回 PID 不自动无扰，必要时在切换前 reset/对齐外环；
+- **静态分配**：所有 `elib_pid_t`、`elib_ctrl_node_t` 和用户节点都由调用者提供；库不分配、不释放内存。
+
+## 构建与测试
+
+无构建系统；把 `include/` 加入头文件路径，把两个源文件加入工程：
 
 ```bash
-# 只用位置式
-arm-none-eabi-gcc -std=c99 -Wall -Wextra -Werror -Iinclude \
-    -c src/elib_pid_pos.c
+# 编译库（ARM）
+arm-none-eabi-gcc -std=c99 -Wall -Wextra -Werror -pedantic \
+    -Iinclude -c src/elib_pid.c src/elib_pid_tree.c
 
-# 只用增量式
-arm-none-eabi-gcc -std=c99 -Wall -Wextra -Werror -Iinclude \
-    -c src/elib_pid_inc.c
+# 编译测试（只用公共头）
+arm-none-eabi-gcc -std=c99 -Wall -Wextra -Werror -pedantic \
+    -Iinclude -c test/test_elib_pid.c
 
-# 测试（会摸到内部助手，多给一个 -Isrc）
-arm-none-eabi-gcc -std=c99 -Wall -Wextra -Werror -Iinclude -Isrc \
-    -c test/test_elib_pid.c
+# 宿主运行回归
+gcc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude \
+    test/test_elib_pid.c src/elib_pid.c src/elib_pid_tree.c -o t_pid
+./t_pid
 ```
 
-## 目录
+期望输出：`ALL PASSED (n checks)`。
 
-```
-include/elib_pid.h     唯一公共头（配置/错误码/参数/两模式 ctx+API）
-src/elib_pid_util.h    内部助手（死区/钳制/校验）
-src/elib_pid_pos.c     位置式
-src/elib_pid_inc.c     增量式
-test/test_elib_pid.c   回归套件（平移用例 + v2 新增防线/微分先行/种子步）
-```
+测试覆盖：通用节点/拓扑（挂接、摘除、插入式删除、并列子节点、父输出有效性与错误）、配置校验、位置式/增量式算法回归、抗饱和/限幅/死区/微分先行/种子步/微分滤波、`set_gains`、FF 替代输出与来源切换、两级/三级串级、多速率、并列内环、自定义节点、外部模糊调参。
 
-## 与 v1 的关系
+## 从 v2 迁移
 
-算法骨架（P 项误差形、I 乘 dt、D 项量纲、分离/抗饱和语义、增量限幅
-回代）与 v1 一致；API 不兼容（单头伞 + 统一错误码 + 抗饱和枚举改名）。
-v2 修复：增量限幅全零静默陷阱（v1 一套测试参数都踩进去了——按 v1
-语义，官方测试里的 `test_inc_compute_first_step` 根本跑不出它写的
-10.025）、运行时参数更新的校验缺口、抗饱和位掩码静默截断；新增
-微分先行开关与种子步。
+v3 是破坏性版本：
+
+- v2 的 `elib_pid_pos_*` / `elib_pid_inc_*` API 和各自的 `ctx` 类型已合并为 `elib_pid_*` + `elib_pid_t`；模式在 `elib_pid_config_t.mode` 中指定；
+- `compute` 不再接收设定值参数：root 用 `elib_ctrl_set_setpoint(&pid.node, sp)`，子节点自动使用父节点输出；
+- v2 的 `elib_pid_pos_ctx_t` / `elib_pid_inc_ctx_t` 与旧头文件已移除；
+- 抗饱和位更名为 `ELIB_PID_AW_CLAMP` / `ELIB_PID_AW_CONDITION`；
+- 新增树节点基类 `elib_ctrl_node_t`、`elib_ctrl_*` API、`elib_pid_set_gains`、`elib_pid_set_feedforward`、`elib_pid_set_output_source`。
 
 ## License
 

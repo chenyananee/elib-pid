@@ -1,919 +1,1248 @@
-/* test_elib_pid.c - PID controller unit tests (v2)
- *
- * Numeric expectations are hand-derived from the four-quadrant
- * formulas in the design sheet; the incremental motor-loop regression
- * is additionally cross-checked against a Python mirror of the
- * algorithm (2026-10-29, convergence ±10 confirmed).
- */
+/* test_elib_pid.c - v3 tree PID regression tests (public API only) */
+#include "elib_pid.h"
+
 #include <stdio.h>
-#include <assert.h>
-#include <math.h>
 #include <string.h>
 
-#include "elib_pid.h"
-#include "elib_pid_util.h"
+static int g_checks;
+static int g_failures;
 
-#define EPSILON 1e-6f
+#define CHECK(cond)                                                       \
+    do {                                                                  \
+        ++g_checks;                                                       \
+        if (!(cond)) {                                                    \
+            ++g_failures;                                                 \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);        \
+        }                                                                 \
+    } while (0)
 
-static int tests_run = 0;
-static int tests_passed = 0;
+#define CHECK_EQ(actual, expected)                                        \
+    do {                                                                  \
+        int a_ = (int)(actual);                                           \
+        int e_ = (int)(expected);                                         \
+        ++g_checks;                                                       \
+        if (a_ != e_) {                                                   \
+            ++g_failures;                                                 \
+            printf("FAIL %s:%d: %s == %d, expected %d\n",                 \
+                   __FILE__, __LINE__, #actual, a_, e_);                  \
+        }                                                                 \
+    } while (0)
 
-#define RUN_TEST(fn) do { \
-    printf("Test: %s... ", #fn); \
-    tests_run++; \
-    fn(); \
-    tests_passed++; \
-    printf("PASSED\n"); \
-} while (0)
+#define CHECK_NEAR(actual, expected)                                      \
+    do {                                                                  \
+        elib_pid_val_t a_ = (elib_pid_val_t)(actual);                     \
+        elib_pid_val_t e_ = (elib_pid_val_t)(expected);                   \
+        elib_pid_val_t d_ = a_ - e_;                                      \
+        ++g_checks;                                                       \
+        if (!(d_ < (elib_pid_val_t)0.0001 &&                              \
+              d_ > (elib_pid_val_t)-0.0001)) {                            \
+            ++g_failures;                                                 \
+            printf("FAIL %s:%d: %s == %f, expected %f\n",                 \
+                   __FILE__, __LINE__, #actual, (double)a_, (double)e_);  \
+        }                                                                 \
+    } while (0)
 
-/* === Utility function tests === */
+#define RUN_TEST(fn)                                                      \
+    do {                                                                  \
+        printf("-- %s\n", #fn);                                           \
+        fn();                                                             \
+    } while (0)
 
-static void test_clamp_mid(void) {
-    elib_pid_val_t result = elib_pid_util_clamp(5.0f, 0.0f, 10.0f);
-    assert(fabsf(result - 5.0f) < EPSILON);
-}
+/* ---- generic test node ------------------------------------------------- */
 
-static void test_clamp_below_min(void) {
-    elib_pid_val_t result = elib_pid_util_clamp(-5.0f, 0.0f, 10.0f);
-    assert(fabsf(result - 0.0f) < EPSILON);
-}
+typedef struct {
+    elib_ctrl_node_t node;
+    elib_pid_val_t last_setpoint;
+    elib_pid_val_t output_bias;
+    int calls;
+    elib_pid_err_t rc;
+} test_node_t;
 
-static void test_clamp_above_max(void) {
-    elib_pid_val_t result = elib_pid_util_clamp(15.0f, 0.0f, 10.0f);
-    assert(fabsf(result - 10.0f) < EPSILON);
-}
+static elib_pid_err_t test_node_compute(elib_ctrl_node_t *node,
+                                        elib_pid_val_t setpoint,
+                                        elib_pid_val_t measurement,
+                                        elib_pid_val_t *output)
+{
+    test_node_t *t = (test_node_t *)node->ctx;
 
-static void test_clamp_at_boundaries(void) {
-    elib_pid_val_t r1 = elib_pid_util_clamp(0.0f, 0.0f, 10.0f);
-    elib_pid_val_t r2 = elib_pid_util_clamp(10.0f, 0.0f, 10.0f);
-    assert(fabsf(r1 - 0.0f) < EPSILON);
-    assert(fabsf(r2 - 10.0f) < EPSILON);
-}
-
-static void test_dead_zone_inside(void) {
-    elib_pid_val_t result = elib_pid_util_dead_zone(0.5f, 1.0f);
-    assert(fabsf(result - 0.0f) < EPSILON);
-}
-
-static void test_dead_zone_outside(void) {
-    elib_pid_val_t result = elib_pid_util_dead_zone(2.0f, 1.0f);
-    assert(fabsf(result - 2.0f) < EPSILON);
-}
-
-static void test_dead_zone_negative(void) {
-    elib_pid_val_t result = elib_pid_util_dead_zone(-2.0f, 1.0f);
-    assert(fabsf(result - (-2.0f)) < EPSILON);
-}
-
-static void test_dead_zone_zero_width(void) {
-    elib_pid_val_t result = elib_pid_util_dead_zone(0.5f, 0.0f);
-    assert(fabsf(result - 0.5f) < EPSILON);
-}
-
-static void test_dead_zone_at_boundary(void) {
-    elib_pid_val_t result = elib_pid_util_dead_zone(1.0f, 1.0f);
-    assert(fabsf(result - 0.0f) < EPSILON);
-}
-
-static void test_params_valid_ok(void) {
-    elib_pid_params_t p = {
-        .kp = 1.0f, .ki = 0.1f, .kd = 0.01f,
-        .dt = 0.01f, .dead_zone = 0.0f,
-        .out_min = -100.0f, .out_max = 100.0f,
-        .d_filter_fn = NULL, .d_filter_ctx = NULL
-    };
-    assert(elib_pid_util_params_valid(&p) == 1);
-}
-
-static void test_params_valid_null(void) {
-    assert(elib_pid_util_params_valid(NULL) == 0);
-}
-
-static void test_params_valid_bad_dt(void) {
-    elib_pid_params_t p = {
-        .kp = 1.0f, .ki = 0.1f, .kd = 0.01f,
-        .dt = 0.0f, .dead_zone = 0.0f,
-        .out_min = -100.0f, .out_max = 100.0f,
-        .d_filter_fn = NULL, .d_filter_ctx = NULL
-    };
-    assert(elib_pid_util_params_valid(&p) == 0);
-}
-
-static void test_params_valid_bad_limits(void) {
-    elib_pid_params_t p = {
-        .kp = 1.0f, .ki = 0.1f, .kd = 0.01f,
-        .dt = 0.01f, .dead_zone = 0.0f,
-        .out_min = 100.0f, .out_max = -100.0f,
-        .d_filter_fn = NULL, .d_filter_ctx = NULL
-    };
-    assert(elib_pid_util_params_valid(&p) == 0);
-}
-
-static void test_params_valid_equal_limits(void) {
-    elib_pid_params_t p = {
-        .kp = 1.0f, .ki = 0.1f, .kd = 0.01f,
-        .dt = 0.01f, .dead_zone = 0.0f,
-        .out_min = 100.0f, .out_max = 100.0f,
-        .d_filter_fn = NULL, .d_filter_ctx = NULL
-    };
-    assert(elib_pid_util_params_valid(&p) == 0);
-}
-
-static void test_params_valid_negative_dead_zone(void) {
-    elib_pid_params_t p = {
-        .kp = 1.0f, .ki = 0.1f, .kd = 0.01f,
-        .dt = 0.01f, .dead_zone = -1.0f,
-        .out_min = -100.0f, .out_max = 100.0f,
-        .d_filter_fn = NULL, .d_filter_ctx = NULL
-    };
-    assert(elib_pid_util_params_valid(&p) == 0);
-}
-
-static void test_delta_valid(void) {
-    elib_pid_params_t p = {
-        .kp = 1.0f, .ki = 0.1f, .kd = 0.01f,
-        .dt = 0.01f, .dead_zone = 0.0f,
-        .out_min = -100.0f, .out_max = 100.0f,
-        .d_filter_fn = NULL, .d_filter_ctx = NULL
-    };
-
-    p.delta_min = -500.0f;
-    p.delta_max = 500.0f;
-    assert(elib_pid_util_delta_valid(&p) == 1);
-
-    p.delta_min = 10.0f; p.delta_max = 5.0f;   /* crossed */
-    assert(elib_pid_util_delta_valid(&p) == 0);
-
-    p.delta_min = 0.0f;  p.delta_max = 0.0f;   /* silent zero-output trap */
-    assert(elib_pid_util_delta_valid(&p) == 0);
-}
-
-/* === Position PID tests === */
-
-static elib_pid_params_t make_pos_params(void) {
-    elib_pid_params_t p = {
-        .kp = 2.0f, .ki = 0.5f, .kd = 0.1f,
-        .dt = 0.01f, .dead_zone = 0.0f,
-        .out_min = -100.0f, .out_max = 100.0f,
-        .d_filter_fn = NULL, .d_filter_ctx = NULL
-    };
-    return p;
-}
-
-static void test_pos_init_valid(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    elib_pid_err_t err = elib_pid_pos_init(&ctx, &p, -50.0f, 50.0f, 10.0f,
-                                           ELIB_PID_POS_AW_CLAMP);
-    assert(err == ELIB_PID_OK);
-    assert(ctx.bit_flags.initialized == 1);
-    assert(ctx.bit_flags.first_step == 1);
-}
-
-static void test_pos_init_null_ctx(void) {
-    elib_pid_params_t p = make_pos_params();
-    assert(elib_pid_pos_init(NULL, &p, -50.0f, 50.0f, 10.0f,
-                             ELIB_PID_POS_AW_CLAMP)
-           == ELIB_PID_ERR_INVALID_PARAM);
-}
-
-static void test_pos_init_null_params(void) {
-    elib_pid_pos_ctx_t ctx;
-    assert(elib_pid_pos_init(&ctx, NULL, -50.0f, 50.0f, 10.0f,
-                             ELIB_PID_POS_AW_CLAMP)
-           == ELIB_PID_ERR_INVALID_PARAM);
-}
-
-static void test_pos_init_bad_integral_limits(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    assert(elib_pid_pos_init(&ctx, &p, 50.0f, -50.0f, 10.0f,
-                             ELIB_PID_POS_AW_CLAMP)
-           == ELIB_PID_ERR_INVALID_PARAM);
-}
-
-static void test_pos_init_bad_sep_threshold(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    assert(elib_pid_pos_init(&ctx, &p, -50.0f, 50.0f, -1.0f,
-                             ELIB_PID_POS_AW_CLAMP)
-           == ELIB_PID_ERR_INVALID_PARAM);
-}
-
-static void test_pos_init_unknown_aw_bit_refused(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-
-    /* bit 2 and up are not anti-windup modes: refuse, never truncate */
-    assert(elib_pid_pos_init(&ctx, &p, -50.0f, 50.0f, 10.0f, 0x04u)
-           == ELIB_PID_ERR_INVALID_PARAM);
-    assert(elib_pid_pos_init(&ctx, &p, -50.0f, 50.0f, 10.0f, 0xFFu)
-           == ELIB_PID_ERR_INVALID_PARAM);
-
-    /* both valid bits combined */
-    assert(elib_pid_pos_init(&ctx, &p, -50.0f, 50.0f, 10.0f,
-                             ELIB_PID_POS_AW_CLAMP | ELIB_PID_POS_AW_CONDITION)
-           == ELIB_PID_OK);
-    assert(ctx.bit_flags.anti_windup_mode == 0x03u);
-
-    /* zero (both modes off) is legal */
-    assert(elib_pid_pos_init(&ctx, &p, -50.0f, 50.0f, 10.0f, 0)
-           == ELIB_PID_OK);
-}
-
-static void test_pos_ignores_delta_fields(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    /* position mode does not use delta_min/delta_max: untouched and ok */
-    p.delta_min = 0.0f;
-    p.delta_max = 0.0f;
-    assert(elib_pid_pos_init(&ctx, &p, -50.0f, 50.0f, 10.0f, 0)
-           == ELIB_PID_OK);
-}
-
-static void test_pos_compute_not_initialized(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_val_t output;
-    (void)memset(&ctx, 0, sizeof(ctx));
-    assert(elib_pid_pos_compute(&ctx, 10.0f, 5.0f, &output)
-           == ELIB_PID_ERR_NOT_INITIALIZED);
-}
-
-static void test_pos_compute_null_output(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    elib_pid_val_t output;
-    elib_pid_pos_init(&ctx, &p, -50.0f, 50.0f, 10.0f, ELIB_PID_POS_AW_CLAMP);
-    assert(elib_pid_pos_compute(&ctx, 10.0f, 5.0f, NULL)
-           == ELIB_PID_ERR_INVALID_PARAM);
-    (void)output;
-}
-
-static void test_pos_compute_p_only(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    p.ki = 0.0f;
-    p.kd = 0.0f;
-    elib_pid_pos_init(&ctx, &p, -50.0f, 50.0f, 100.0f, 0);
-
-    elib_pid_val_t output;
-    assert(elib_pid_pos_compute(&ctx, 10.0f, 5.0f, &output) == ELIB_PID_OK);
-    assert(fabsf(output - 10.0f) < EPSILON);
-}
-
-static void test_pos_compute_output_clamped(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    p.ki = 0.0f;
-    p.kd = 0.0f;
-    p.out_max = 5.0f;
-    elib_pid_pos_init(&ctx, &p, -50.0f, 50.0f, 100.0f, 0);
-
-    elib_pid_val_t output;
-    elib_pid_pos_compute(&ctx, 100.0f, 0.0f, &output);
-    assert(fabsf(output - 5.0f) < EPSILON);
-}
-
-static void test_pos_compute_dead_zone(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    p.ki = 0.0f;
-    p.kd = 0.0f;
-    p.dead_zone = 2.0f;
-    elib_pid_pos_init(&ctx, &p, -50.0f, 50.0f, 100.0f, 0);
-
-    elib_pid_val_t output;
-    elib_pid_pos_compute(&ctx, 10.0f, 9.0f, &output);
-    assert(fabsf(output - 0.0f) < EPSILON);
-}
-
-static void test_pos_compute_integral_separation(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    p.kd = 0.0f;
-    elib_pid_pos_init(&ctx, &p, -100.0f, 100.0f, 5.0f, 0);
-
-    elib_pid_val_t output;
-    elib_pid_pos_compute(&ctx, 100.0f, 90.0f, &output);
-    /* error = 10 > sep_threshold(5): integral frozen, output = kp*10 */
-    assert(fabsf(output - 20.0f) < EPSILON);
-}
-
-static void test_pos_compute_integral_accumulates(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    p.kd = 0.0f;
-    elib_pid_pos_init(&ctx, &p, -100.0f, 100.0f, 100.0f, 0);
-
-    elib_pid_val_t output;
-    elib_pid_pos_compute(&ctx, 100.0f, 90.0f, &output);
-    /* kp*10 + ki*integral; integral = 10*0.01 = 0.1 */
-    assert(fabsf(output - 20.05f) < EPSILON);
-
-    elib_pid_pos_compute(&ctx, 100.0f, 90.0f, &output);
-    /* integral = 0.2 */
-    assert(fabsf(output - 20.1f) < EPSILON);
-}
-
-static void test_pos_compute_anti_windup_clamp(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    p.kd = 0.0f;
-    p.out_max = 100.0f;
-    p.out_min = -100.0f;
-    elib_pid_pos_init(&ctx, &p, -1.0f, 1.0f, 100.0f,
-                      ELIB_PID_POS_AW_CLAMP);
-
-    elib_pid_val_t output;
-    for (int i = 0; i < 1000; i++) {
-        elib_pid_pos_compute(&ctx, 100.0f, 0.0f, &output);
+    (void)measurement;
+    ++t->calls;
+    t->last_setpoint = setpoint;
+    if (t->rc != ELIB_PID_OK) {
+        return t->rc;
     }
-    assert(ctx.integral <= 1.0f + EPSILON);
+    *output = setpoint + t->output_bias;
+    return ELIB_PID_OK;
 }
 
-static void test_pos_compute_anti_windup_condition(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    p.kd = 0.0f;
-    p.out_max = 25.0f;
-    p.out_min = -25.0f;
-    elib_pid_pos_init(&ctx, &p, -100.0f, 100.0f, 100.0f,
-                      ELIB_PID_POS_AW_CONDITION);
-
-    elib_pid_val_t output;
-    elib_pid_pos_compute(&ctx, 100.0f, 0.0f, &output);
-    assert(fabsf(output - 25.0f) < EPSILON);
-    elib_pid_val_t integral_after_step1 = ctx.integral;
-
-    elib_pid_pos_compute(&ctx, 100.0f, 0.0f, &output);
-    assert(fabsf(output - 25.0f) < EPSILON);
-    /* second step could not integrate: rolled back */
-    assert(fabsf(ctx.integral - integral_after_step1) < EPSILON);
+static void test_node_init(test_node_t *t, elib_pid_val_t bias)
+{
+    (void)memset(t, 0, sizeof(*t));
+    t->output_bias = bias;
+    t->rc = ELIB_PID_OK;
+    CHECK_EQ(elib_ctrl_init(&t->node, test_node_compute, t), ELIB_PID_OK);
 }
 
-static void test_pos_reset(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    elib_pid_pos_init(&ctx, &p, -50.0f, 50.0f, 100.0f, 0);
+/* ---- configuration helpers -------------------------------------------- */
 
-    elib_pid_val_t output;
-    elib_pid_pos_compute(&ctx, 10.0f, 5.0f, &output);
+static elib_pid_config_t position_config(void)
+{
+    elib_pid_config_t c;
 
-    assert(elib_pid_pos_reset(&ctx) == ELIB_PID_OK);
-    assert(fabsf(ctx.integral - 0.0f) < EPSILON);
-    assert(fabsf(ctx.prev_error - 0.0f) < EPSILON);
-    assert(ctx.bit_flags.first_step == 1);
+    (void)memset(&c, 0, sizeof(c));
+    c.mode = ELIB_PID_MODE_POSITION;
+    c.kp = (elib_pid_val_t)1;
+    c.dt = (elib_pid_val_t)1;
+    c.out_min = (elib_pid_val_t)-100;
+    c.out_max = (elib_pid_val_t)100;
+    c.integral_min = (elib_pid_val_t)-100;
+    c.integral_max = (elib_pid_val_t)100;
+    return c;
 }
 
-static void test_pos_deinit(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    elib_pid_pos_init(&ctx, &p, -50.0f, 50.0f, 10.0f, 0);
+static elib_pid_config_t incremental_config(void)
+{
+    elib_pid_config_t c;
 
-    elib_pid_pos_deinit(&ctx);
-    assert(ctx.bit_flags.initialized == 0);
-
-    elib_pid_val_t output;
-    assert(elib_pid_pos_compute(&ctx, 10.0f, 5.0f, &output)
-           == ELIB_PID_ERR_NOT_INITIALIZED);
+    (void)memset(&c, 0, sizeof(c));
+    c.mode = ELIB_PID_MODE_INCREMENTAL;
+    c.kp = (elib_pid_val_t)1;
+    c.dt = (elib_pid_val_t)1;
+    c.out_min = (elib_pid_val_t)-100;
+    c.out_max = (elib_pid_val_t)100;
+    c.delta_min = (elib_pid_val_t)-100;
+    c.delta_max = (elib_pid_val_t)100;
+    return c;
 }
 
-/* ---- derivative placement (v2 centerpiece) ---- */
+/* ---- generic node ------------------------------------------------------ */
 
-static int filter_calls;
+static void test_ctrl_init_errors(void)
+{
+    test_node_t t;
+    elib_ctrl_node_t node;
 
-static elib_pid_val_t counting_d_filter_fn(elib_pid_val_t raw_d,
-                                           elib_pid_val_t dt,
-                                           void *user_ctx) {
+    (void)memset(&t, 0, sizeof(t));
+    CHECK_EQ(elib_ctrl_init(NULL, test_node_compute, &t),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_ctrl_init(&node, NULL, &t),
+             ELIB_PID_ERR_INVALID_PARAM);
+
+    (void)memset(&node, 0, sizeof(node));
+    CHECK_EQ(elib_ctrl_init(&node, test_node_compute, &t), ELIB_PID_OK);
+    CHECK(node.compute == test_node_compute);
+    CHECK(node.ctx == &t);
+    CHECK(node.parent == NULL);
+    CHECK(node.first_child == NULL);
+    CHECK(node.next_sibling == NULL);
+    CHECK_EQ(node.has_output, 0);
+    CHECK_EQ(node.requires_parent, 1);
+    CHECK_NEAR(node.setpoint, 0);
+    CHECK_NEAR(node.last_output, 0);
+
+    CHECK_EQ(elib_ctrl_compute(NULL, (elib_pid_val_t)0, &node.last_output),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_ctrl_compute(&node, (elib_pid_val_t)0, NULL),
+             ELIB_PID_ERR_INVALID_PARAM);
+}
+
+static void test_ctrl_set_setpoint(void)
+{
+    test_node_t a;
+    test_node_t b;
+    elib_ctrl_node_t uninit;
+
+    test_node_init(&a, (elib_pid_val_t)0);
+    test_node_init(&b, (elib_pid_val_t)0);
+
+    CHECK_EQ(elib_ctrl_set_setpoint(NULL, (elib_pid_val_t)1),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_ctrl_set_setpoint(&a.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_NEAR(a.node.setpoint, 10);
+
+    CHECK_EQ(elib_ctrl_attach(&a.node, &b.node), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&b.node, (elib_pid_val_t)10),
+             ELIB_PID_ERR_NOT_ROOT);
+    CHECK_EQ(elib_ctrl_set_setpoint(&a.node, (elib_pid_val_t)20),
+             ELIB_PID_OK);
+
+    (void)memset(&uninit, 0, sizeof(uninit));
+    CHECK_EQ(elib_ctrl_set_setpoint(&uninit, (elib_pid_val_t)1),
+             ELIB_PID_ERR_NOT_INITIALIZED);
+}
+
+static void test_ctrl_attach_errors(void)
+{
+    test_node_t a;
+    test_node_t b;
+    test_node_t c;
+    elib_ctrl_node_t uninit;
+
+    test_node_init(&a, (elib_pid_val_t)0);
+    test_node_init(&b, (elib_pid_val_t)0);
+    test_node_init(&c, (elib_pid_val_t)0);
+    (void)memset(&uninit, 0, sizeof(uninit));
+
+    CHECK_EQ(elib_ctrl_attach(NULL, &b.node),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_ctrl_attach(&a.node, NULL),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_ctrl_attach(&a.node, &a.node),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_ctrl_attach(&uninit, &b.node),
+             ELIB_PID_ERR_NOT_INITIALIZED);
+    CHECK_EQ(elib_ctrl_attach(&a.node, &b.node), ELIB_PID_OK);
+    CHECK(b.node.parent == &a.node);
+    CHECK(a.node.first_child == &b.node);
+    CHECK_EQ(elib_ctrl_attach(&a.node, &b.node),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_ctrl_attach(&b.node, &a.node),
+             ELIB_PID_ERR_INVALID_PARAM);
+
+    CHECK_EQ(elib_ctrl_attach(&a.node, &c.node), ELIB_PID_OK);
+    CHECK(a.node.first_child == &b.node);
+    CHECK(b.node.next_sibling == &c.node);
+}
+
+static void test_ctrl_compute_custom(void)
+{
+    test_node_t a;
+    test_node_t b;
+    elib_pid_val_t out;
+
+    test_node_init(&a, (elib_pid_val_t)2);
+    test_node_init(&b, (elib_pid_val_t)4);
+
+    CHECK_EQ(elib_ctrl_set_setpoint(&a.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_compute(&a.node, (elib_pid_val_t)5, &out),
+             ELIB_PID_OK);
+    CHECK_NEAR(out, 12);
+    CHECK_NEAR(a.node.last_output, 12);
+    CHECK_EQ(a.node.has_output, 1);
+    CHECK_EQ(a.calls, 1);
+    CHECK_NEAR(a.last_setpoint, 10);
+
+    CHECK_EQ(elib_ctrl_attach(&a.node, &b.node), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_compute(&b.node, (elib_pid_val_t)1, &out),
+             ELIB_PID_OK);
+    CHECK_NEAR(out, 16);
+    CHECK_NEAR(b.last_setpoint, 12);
+    CHECK_EQ(b.node.has_output, 1);
+}
+
+static void test_ctrl_parent_not_ready(void)
+{
+    test_node_t parent;
+    test_node_t child;
+    elib_pid_val_t out;
+
+    test_node_init(&parent, (elib_pid_val_t)0);
+    test_node_init(&child, (elib_pid_val_t)3);
+    CHECK_EQ(elib_ctrl_attach(&parent.node, &child.node), ELIB_PID_OK);
+
+    CHECK_EQ(elib_ctrl_compute(&child.node, (elib_pid_val_t)0, &out),
+             ELIB_PID_ERR_NOT_READY);
+    CHECK_EQ(child.node.has_output, 0);
+    CHECK_EQ(child.calls, 0);
+
+    CHECK_EQ(elib_ctrl_compute(&parent.node, (elib_pid_val_t)0, &out),
+             ELIB_PID_OK);
+    CHECK_EQ(parent.node.has_output, 1);
+    CHECK_EQ(elib_ctrl_compute(&child.node, (elib_pid_val_t)0, &out),
+             ELIB_PID_OK);
+    CHECK_EQ(child.node.has_output, 1);
+
+    /* A computed parent output of zero is valid. */
+    CHECK_NEAR(parent.node.last_output, 0);
+    CHECK_EQ(elib_ctrl_compute(&child.node, (elib_pid_val_t)0, &out),
+             ELIB_PID_OK);
+
+    /* Explicit opt-out: no parent output needed. */
+    parent.node.has_output = 0u;
+    child.node.requires_parent = 0u;
+    CHECK_EQ(elib_ctrl_compute(&child.node, (elib_pid_val_t)0, &out),
+             ELIB_PID_OK);
+}
+
+static void test_ctrl_error_clears_output(void)
+{
+    test_node_t t;
+    elib_pid_val_t out;
+
+    test_node_init(&t, (elib_pid_val_t)1);
+    CHECK_EQ(elib_ctrl_compute(&t.node, (elib_pid_val_t)0, &out),
+             ELIB_PID_OK);
+    CHECK_EQ(t.node.has_output, 1);
+
+    t.rc = ELIB_PID_ERR_INVALID_PARAM;
+    CHECK_EQ(elib_ctrl_compute(&t.node, (elib_pid_val_t)0, &out),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(t.node.has_output, 0);
+
+    t.rc = ELIB_PID_OK;
+    CHECK_EQ(elib_ctrl_compute(&t.node, (elib_pid_val_t)0, &out),
+             ELIB_PID_OK);
+    CHECK_EQ(t.node.has_output, 1);
+}
+
+static void test_ctrl_detach(void)
+{
+    test_node_t a;
+    test_node_t b;
+    test_node_t c;
+
+    test_node_init(&a, (elib_pid_val_t)0);
+    test_node_init(&b, (elib_pid_val_t)0);
+    test_node_init(&c, (elib_pid_val_t)0);
+
+    CHECK_EQ(elib_ctrl_attach(&a.node, &b.node), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_attach(&a.node, &c.node), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_detach(NULL), ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_ctrl_detach(&b.node), ELIB_PID_OK);
+    CHECK(b.node.parent == NULL);
+    CHECK(b.node.next_sibling == NULL);
+    CHECK(a.node.first_child == &c.node);
+    CHECK_EQ(elib_ctrl_detach(&a.node), ELIB_PID_OK);
+}
+
+static void test_ctrl_splice(void)
+{
+    test_node_t a;
+    test_node_t b;
+    test_node_t c;
+    test_node_t d;
+
+    test_node_init(&a, (elib_pid_val_t)0);
+    test_node_init(&b, (elib_pid_val_t)0);
+    test_node_init(&c, (elib_pid_val_t)0);
+    test_node_init(&d, (elib_pid_val_t)0);
+
+    CHECK_EQ(elib_ctrl_attach(&a.node, &b.node), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_attach(&a.node, &d.node), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_attach(&b.node, &c.node), ELIB_PID_OK);
+
+    CHECK_EQ(elib_ctrl_splice_out(&b.node), ELIB_PID_OK);
+    CHECK(b.node.parent == NULL);
+    CHECK(b.node.first_child == NULL);
+    CHECK(b.node.parent == NULL);
+    CHECK(c.node.parent == &a.node);
+    CHECK(a.node.first_child == &d.node);
+    CHECK(d.node.next_sibling == &c.node);
+
+    CHECK_EQ(elib_ctrl_splice_out(NULL), ELIB_PID_ERR_INVALID_PARAM);
+
+    /* Splice a root: its children become roots. */
+    test_node_init(&a, (elib_pid_val_t)0);
+    test_node_init(&b, (elib_pid_val_t)0);
+    test_node_init(&c, (elib_pid_val_t)0);
+    CHECK_EQ(elib_ctrl_attach(&a.node, &b.node), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_attach(&a.node, &c.node), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_splice_out(&a.node), ELIB_PID_OK);
+    CHECK(a.node.first_child == NULL);
+    CHECK(b.node.parent == NULL);
+    CHECK(c.node.parent == NULL);
+}
+
+static void test_ctrl_fanout(void)
+{
+    test_node_t a;
+    test_node_t b;
+    test_node_t c;
+    elib_pid_val_t out;
+
+    test_node_init(&a, (elib_pid_val_t)0);
+    test_node_init(&b, (elib_pid_val_t)1);
+    test_node_init(&c, (elib_pid_val_t)2);
+    CHECK_EQ(elib_ctrl_attach(&a.node, &b.node), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_attach(&a.node, &c.node), ELIB_PID_OK);
+
+    CHECK_EQ(elib_ctrl_set_setpoint(&a.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_compute(&a.node, (elib_pid_val_t)0, &out),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_compute(&b.node, (elib_pid_val_t)0, &out),
+             ELIB_PID_OK);
+    CHECK_NEAR(b.last_setpoint, 10);
+    CHECK_NEAR(out, 11);
+    CHECK_EQ(elib_ctrl_compute(&c.node, (elib_pid_val_t)0, &out),
+             ELIB_PID_OK);
+    CHECK_NEAR(c.last_setpoint, 10);
+    CHECK_NEAR(out, 12);
+}
+
+/* ---- PID configuration ------------------------------------------------- */
+
+static void test_pid_init_errors(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg;
+
+    (void)memset(&pid, 0, sizeof(pid));
+    cfg = position_config();
+
+    CHECK_EQ(elib_pid_init(NULL, &cfg), ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_pid_init(&pid, NULL), ELIB_PID_ERR_INVALID_PARAM);
+
+    cfg = position_config();
+    cfg.dt = (elib_pid_val_t)0;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_ERR_INVALID_PARAM);
+
+    cfg = position_config();
+    cfg.out_min = cfg.out_max;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_ERR_INVALID_PARAM);
+
+    cfg = position_config();
+    cfg.out_min = (elib_pid_val_t)2;
+    cfg.out_max = (elib_pid_val_t)1;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_ERR_INVALID_PARAM);
+
+    cfg = position_config();
+    cfg.dead_zone = (elib_pid_val_t)-1;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_ERR_INVALID_PARAM);
+
+    cfg = position_config();
+    cfg.mode = (elib_pid_mode_t)2;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_ERR_INVALID_PARAM);
+
+    cfg = position_config();
+    cfg.anti_windup = (uint8_t)0x80;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_ERR_INVALID_PARAM);
+
+    cfg = position_config();
+    cfg.integral_min = cfg.integral_max;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_ERR_INVALID_PARAM);
+
+    cfg = position_config();
+    cfg.integral_sep_threshold = (elib_pid_val_t)-1;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_ERR_INVALID_PARAM);
+
+    cfg = incremental_config();
+    cfg.delta_min = cfg.delta_max = (elib_pid_val_t)0;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_ERR_INVALID_PARAM);
+
+    cfg = incremental_config();
+    cfg.delta_min = (elib_pid_val_t)2;
+    cfg.delta_max = (elib_pid_val_t)1;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_ERR_INVALID_PARAM);
+
+    /* Inactive-mode fields are ignored. */
+    cfg = incremental_config();
+    cfg.integral_min = cfg.integral_max = (elib_pid_val_t)5;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    cfg = position_config();
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, NULL),
+             ELIB_PID_ERR_INVALID_PARAM);
+}
+
+static void test_pid_init_state(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+
+    (void)memset(&pid, 0, sizeof(pid));
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(pid.initialized, 1);
+    CHECK(pid.node.compute != NULL);
+    CHECK(pid.node.ctx == &pid);
+    CHECK_EQ(pid.node.has_output, 0);
+    CHECK_EQ(pid.node.requires_parent, 1);
+    CHECK_EQ(pid.source, ELIB_PID_OUTPUT_PID);
+    CHECK_NEAR(pid.feedforward, 0);
+    CHECK_EQ(pid.first_step, 1);
+    CHECK(pid.node.parent == NULL);
+
+    elib_pid_deinit(&pid);
+    CHECK_EQ(pid.initialized, 0);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out),
+             ELIB_PID_ERR_NOT_INITIALIZED);
+    CHECK_EQ(elib_pid_reset(&pid), ELIB_PID_ERR_NOT_INITIALIZED);
+    CHECK_EQ(elib_pid_set_gains(&pid, 1, 1, 1),
+             ELIB_PID_ERR_NOT_INITIALIZED);
+    CHECK_EQ(elib_pid_set_feedforward(&pid, 1),
+             ELIB_PID_ERR_NOT_INITIALIZED);
+    CHECK_EQ(elib_pid_set_output_source(&pid, ELIB_PID_OUTPUT_FEEDFORWARD),
+             ELIB_PID_ERR_NOT_INITIALIZED);
+    CHECK_EQ(elib_pid_set_config(&pid, &cfg),
+             ELIB_PID_ERR_NOT_INITIALIZED);
+    CHECK_EQ(elib_pid_compute(NULL, (elib_pid_val_t)0, &out),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_pid_reset(NULL), ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_pid_set_output_source(NULL, ELIB_PID_OUTPUT_PID),
+             ELIB_PID_ERR_INVALID_PARAM);
+}
+
+static void test_pid_set_config(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_config_t bad;
+    elib_pid_val_t out;
+
+    cfg.kp = (elib_pid_val_t)1;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
+
+    cfg.kp = (elib_pid_val_t)2;
+    CHECK_EQ(elib_pid_set_config(&pid, &cfg), ELIB_PID_OK);
+    CHECK_NEAR(pid.cfg.kp, 2);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 20);
+
+    bad = cfg;
+    bad.dt = (elib_pid_val_t)0;
+    CHECK_EQ(elib_pid_set_config(&pid, &bad),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_NEAR(pid.cfg.kp, 2);
+
+    bad = incremental_config();
+    CHECK_EQ(elib_pid_set_config(&pid, &bad),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_NEAR(pid.cfg.kp, 2);
+
+    CHECK_EQ(elib_pid_set_config(NULL, &cfg),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_pid_set_config(&pid, NULL),
+             ELIB_PID_ERR_INVALID_PARAM);
+}
+
+static void test_pid_set_gains(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+
+    cfg.kp = (elib_pid_val_t)1;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
+
+    CHECK_EQ(elib_pid_set_gains(&pid, (elib_pid_val_t)2,
+                                (elib_pid_val_t)0, (elib_pid_val_t)0),
+             ELIB_PID_OK);
+    CHECK_NEAR(pid.cfg.kp, 2);
+    CHECK_NEAR(pid.cfg.ki, 0);
+    CHECK_NEAR(pid.cfg.kd, 0);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 20);
+
+    CHECK_EQ(elib_pid_set_gains(NULL, 1, 1, 1),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_pid_set_gains(&pid, 1, 1, 1), ELIB_PID_OK);
+}
+
+/* ---- position PID ------------------------------------------------------ */
+
+static void test_pos_p_only(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+
+    cfg.kp = (elib_pid_val_t)2;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 20);
+    CHECK_EQ(pid.node.saturated, 0);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)2, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 16);
+}
+
+static void test_pos_integral(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+
+    cfg.kp = (elib_pid_val_t)0;
+    cfg.ki = (elib_pid_val_t)1;
+    cfg.dt = (elib_pid_val_t)0.1;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 1);
+    CHECK_NEAR(pid.integral, 1);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 2);
+    CHECK_NEAR(pid.integral, 2);
+}
+
+static void test_pos_separation(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+
+    cfg.kp = (elib_pid_val_t)0;
+    cfg.ki = (elib_pid_val_t)1;
+    cfg.integral_sep_threshold = (elib_pid_val_t)5;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 0);
+    CHECK_NEAR(pid.integral, 0);
+
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)5),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 5);
+    CHECK_NEAR(pid.integral, 5);
+}
+
+static void test_pos_aw_clamp(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+
+    cfg.kp = (elib_pid_val_t)0;
+    cfg.ki = (elib_pid_val_t)1;
+    cfg.integral_min = (elib_pid_val_t)-0.5;
+    cfg.integral_max = (elib_pid_val_t)0.5;
+    cfg.anti_windup = (uint8_t)ELIB_PID_AW_CLAMP;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 0.5);
+    CHECK_NEAR(pid.integral, 0.5);
+}
+
+static void test_pos_aw_condition(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+
+    cfg.kp = (elib_pid_val_t)1;
+    cfg.ki = (elib_pid_val_t)1;
+    cfg.out_min = (elib_pid_val_t)-1;
+    cfg.out_max = (elib_pid_val_t)1;
+    cfg.anti_windup = (uint8_t)ELIB_PID_AW_CONDITION;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 1);
+    CHECK_NEAR(pid.integral, 0);
+    CHECK_EQ(pid.node.saturated, 1);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 1);
+    CHECK_NEAR(pid.integral, 0);
+}
+
+static void test_pos_output_clamp(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+
+    cfg.kp = (elib_pid_val_t)1;
+    cfg.out_min = (elib_pid_val_t)-5;
+    cfg.out_max = (elib_pid_val_t)5;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 5);
+    CHECK_EQ(pid.node.saturated, 1);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)-10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, -5);
+    CHECK_EQ(pid.node.saturated, -1);
+}
+
+static void test_pos_dead_zone(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+
+    cfg.kp = (elib_pid_val_t)1;
+    cfg.dead_zone = (elib_pid_val_t)1;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)9.5, &out),
+             ELIB_PID_OK);
+    CHECK_NEAR(out, 0);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)20),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)9.5, &out),
+             ELIB_PID_OK);
+    CHECK_NEAR(out, 10.5);
+}
+
+static void test_pos_derivative_error(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+
+    cfg.kp = (elib_pid_val_t)0;
+    cfg.kd = (elib_pid_val_t)1;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 0);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 0);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)20),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
+}
+
+static void test_pos_derivative_measurement(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+
+    cfg.kp = (elib_pid_val_t)0;
+    cfg.kd = (elib_pid_val_t)1;
+    cfg.d_on_meas = 1u;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 0);
+
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)20),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 0);
+
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)2, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, -2);
+}
+
+static int g_filter_calls;
+
+static elib_pid_val_t test_filter(elib_pid_val_t raw_d,
+                                  elib_pid_val_t dt,
+                                  void *ctx)
+{
+    int *calls = (int *)ctx;
+
     (void)dt;
-    (void)user_ctx;
-    filter_calls++;
-    return raw_d * 0.5f;
+    ++(*calls);
+    return raw_d * (elib_pid_val_t)2;
 }
 
-/* position, derivative on ERROR: a setpoint jump differentiates
- * straight into the D term */
-static void test_pos_d_on_error_kick(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    p.ki = 0.0f;
-    p.kd = 0.1f;
-    p.out_min = -200.0f;   /* wide bounds: the raw kick value must be
-                               visible un-clamped */
-    p.out_max = 200.0f;
-    p.d_on_meas = 0u;              /* classic form */
-    elib_pid_pos_init(&ctx, &p, -100.0f, 100.0f, 100.0f, 0);
+static void test_pos_derivative_filter(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
 
-    elib_pid_val_t output;
-    /* step 1: seeding - D is zero even in error form, no startup kick */
-    elib_pid_pos_compute(&ctx, 10.0f, 0.0f, &output);
-    assert(fabsf(output - 20.0f) < EPSILON);
-
-    /* step 2: setpoint jumps 10 -> 20, measurement still 0
-     * e goes 10 -> 20, d_raw = (20-10)/0.01 = 1000, D = 100 */
-    elib_pid_pos_compute(&ctx, 20.0f, 0.0f, &output);
-    assert(fabsf(output - 140.0f) < EPSILON);
+    g_filter_calls = 0;
+    cfg.kp = (elib_pid_val_t)0;
+    cfg.kd = (elib_pid_val_t)1;
+    cfg.d_on_meas = 1u;
+    cfg.d_filter_fn = test_filter;
+    cfg.d_filter_ctx = &g_filter_calls;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_EQ(g_filter_calls, 0);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)2, &out), ELIB_PID_OK);
+    CHECK_EQ(g_filter_calls, 1);
+    CHECK_NEAR(out, -4);
 }
 
-/* position, derivative on MEASUREMENT ("derivative first"): the same
- * setpoint jump does NOT touch the D term */
-static void test_pos_d_on_meas_no_setpoint_kick(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    p.ki = 0.0f;
-    p.kd = 0.1f;
-    p.d_on_meas = 1u;
-    elib_pid_pos_init(&ctx, &p, -100.0f, 100.0f, 100.0f, 0);
+static void test_pos_reset(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
 
-    elib_pid_val_t output;
-    /* step 1: seeding - D zero */
-    elib_pid_pos_compute(&ctx, 10.0f, 0.0f, &output);
-    assert(fabsf(output - 20.0f) < EPSILON);
-
-    /* step 2: setpoint jumps 10 -> 20, measurement unchanged: the
-     * measurement history does not move, D stays 0, output is pure P */
-    elib_pid_pos_compute(&ctx, 20.0f, 0.0f, &output);
-    assert(fabsf(output - 40.0f) < EPSILON);
-
-    /* step 3: measurement jumps 0 -> 5: NOW the D term reacts
-     * d_raw = (0 - 5)/0.01 = -500, D = -50; e = 15 => P = 30 */
-    elib_pid_pos_compute(&ctx, 20.0f, 5.0f, &output);
-    assert(fabsf(output - (-20.0f)) < EPSILON);
+    cfg.kp = (elib_pid_val_t)0;
+    cfg.ki = (elib_pid_val_t)1;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(pid.integral, 10);
+    CHECK_EQ(elib_pid_reset(&pid), ELIB_PID_OK);
+    CHECK_NEAR(pid.integral, 0);
+    CHECK_NEAR(pid.prev_error, 0);
+    CHECK_NEAR(pid.prev_measurement, 0);
+    CHECK_EQ(pid.first_step, 1);
+    CHECK_EQ(pid.node.has_output, 0);
+    CHECK_NEAR(pid.cfg.ki, 1);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
 }
 
-static void test_pos_reset_rearms_seeding(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    p.ki = 0.0f;
-    p.kd = 0.1f;
-    p.d_on_meas = 0u;
-    elib_pid_pos_init(&ctx, &p, -100.0f, 100.0f, 100.0f, 0);
+/* ---- incremental PID --------------------------------------------------- */
 
-    elib_pid_val_t output;
-    elib_pid_pos_compute(&ctx, 10.0f, 0.0f, &output);   /* seeding */
-    elib_pid_pos_compute(&ctx, 10.0f, 5.0f, &output);   /* D active */
+static void test_inc_first_step(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = incremental_config();
+    elib_pid_val_t out;
 
-    assert(elib_pid_pos_reset(&ctx) == ELIB_PID_OK);
-    /* seeding again: D zero on the first step after reset */
-    elib_pid_pos_compute(&ctx, 10.0f, 0.0f, &output);
-    assert(fabsf(output - 20.0f) < EPSILON);
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)0),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 0);
 }
 
-static void test_pos_d_filter(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    p.ki = 0.0f;
-    p.kd = 0.1f;
-    p.d_on_meas = 0u;
-    p.d_filter_fn = counting_d_filter_fn;
-    filter_calls = 0;
-    elib_pid_pos_init(&ctx, &p, -100.0f, 100.0f, 100.0f, 0);
+static void test_inc_delta_clamp(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = incremental_config();
+    elib_pid_val_t out;
 
-    elib_pid_val_t output;
-    /* seeding step: D = 0 AND the filter is never called (its state
-     * must not be dragged by a zero-in kick) */
-    elib_pid_pos_compute(&ctx, 10.0f, 0.0f, &output);
-    assert(fabsf(output - 20.0f) < EPSILON);
-    assert(filter_calls == 0);
-
-    /* second step, measurement moves 0 -> 5:
-     * e goes 10 -> 5, d_raw = (5-10)/0.01 = -500, filtered -250,
-     * D = -25, P = 10 */
-    elib_pid_pos_compute(&ctx, 10.0f, 5.0f, &output);
-    assert(fabsf(output - (-15.0f)) < EPSILON);
-    assert(filter_calls == 1);
-
-    /* reset: seeding again, filter still untouched */
-    assert(elib_pid_pos_reset(&ctx) == ELIB_PID_OK);
-    elib_pid_pos_compute(&ctx, 10.0f, 0.0f, &output);
-    assert(fabsf(output - 20.0f) < EPSILON);
-    assert(filter_calls == 1);
+    cfg.delta_min = (elib_pid_val_t)-1;
+    cfg.delta_max = (elib_pid_val_t)1;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 1);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 1);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)0),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 0);
 }
 
-static void test_pos_set_params(void) {
-    elib_pid_pos_ctx_t ctx;
-    elib_pid_params_t p = make_pos_params();
-    p.ki = 0.0f;
-    p.kd = 0.0f;
-    elib_pid_pos_init(&ctx, &p, -50.0f, 50.0f, 100.0f, 0);
+static void test_inc_output_clamp(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = incremental_config();
+    elib_pid_val_t out;
 
-    elib_pid_val_t output;
-    elib_pid_pos_compute(&ctx, 10.0f, 5.0f, &output);
-    /* kp=2, error=5, output=10 */
-    assert(fabsf(output - 10.0f) < EPSILON);
-
-    /* change kp at runtime */
-    elib_pid_params_t new_p = p;
-    new_p.kp = 4.0f;
-    assert(elib_pid_pos_set_params(&ctx, &new_p) == ELIB_PID_OK);
-
-    elib_pid_pos_compute(&ctx, 10.0f, 5.0f, &output);
-    /* kp=4, error=5, output=20 */
-    assert(fabsf(output - 20.0f) < EPSILON);
+    cfg.out_min = (elib_pid_val_t)0;
+    cfg.out_max = (elib_pid_val_t)5;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 5);
+    CHECK_EQ(pid.node.saturated, 1);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 5);
+    CHECK_EQ(pid.node.saturated, 0);
 }
 
-static void test_pos_set_params_not_initialized(void) {
-    elib_pid_pos_ctx_t ctx;
-    (void)memset(&ctx, 0, sizeof(ctx));
-    elib_pid_params_t p = make_pos_params();
-    assert(elib_pid_pos_set_params(&ctx, &p)
-           == ELIB_PID_ERR_NOT_INITIALIZED);
+static void test_inc_derivative(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = incremental_config();
+    elib_pid_val_t out;
+
+    cfg.kp = (elib_pid_val_t)0;
+    cfg.kd = (elib_pid_val_t)1;
+    cfg.d_on_meas = 1u;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)0),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 0);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)1, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, -1);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)1, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 0);
 }
 
-/* === Incremental PID tests === */
+static void test_inc_reset(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = incremental_config();
+    elib_pid_val_t out;
 
-static elib_pid_params_t make_inc_params(void) {
-    elib_pid_params_t p = {
-        .kp = 2.0f, .ki = 0.5f, .kd = 0.1f,
-        .dt = 0.01f, .dead_zone = 0.0f,
-        .out_min = -100.0f, .out_max = 100.0f,
-        .delta_min = -1000.0f, .delta_max = 1000.0f, /* explicit, never
-                                                         both zero */
-        .d_filter_fn = NULL, .d_filter_ctx = NULL
-    };
-    return p;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(pid.prev_output, 10);
+    CHECK_EQ(elib_pid_reset(&pid), ELIB_PID_OK);
+    CHECK_NEAR(pid.prev_output, 0);
+    CHECK_NEAR(pid.prev_error, 0);
+    CHECK_NEAR(pid.prev2_error, 0);
+    CHECK_NEAR(pid.prev_measurement, 0);
+    CHECK_NEAR(pid.prev2_measurement, 0);
+    CHECK_EQ(pid.first_step, 1);
+    CHECK_EQ(pid.node.has_output, 0);
+
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
 }
 
-static void test_inc_init_valid(void) {
-    elib_pid_inc_ctx_t ctx;
-    elib_pid_params_t p = make_inc_params();
-    assert(elib_pid_inc_init(&ctx, &p) == ELIB_PID_OK);
-    assert(ctx.bit_flags.initialized == 1);
-    assert(ctx.bit_flags.first_step == 1);
+/* ---- feedforward / alternate output ------------------------------------ */
+
+static void test_ff_output_and_clamp(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+
+    cfg.out_min = (elib_pid_val_t)-10;
+    cfg.out_max = (elib_pid_val_t)10;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_set_feedforward(&pid, (elib_pid_val_t)3),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_set_output_source(&pid, ELIB_PID_OUTPUT_FEEDFORWARD),
+             ELIB_PID_OK);
+    CHECK_EQ(pid.node.requires_parent, 0);
+    CHECK_EQ(pid.node.has_output, 0);
+
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)123, &out),
+             ELIB_PID_OK);
+    CHECK_NEAR(out, 3);
+    CHECK_EQ(pid.node.has_output, 1);
+    CHECK_EQ(pid.node.saturated, 0);
+
+    CHECK_EQ(elib_pid_set_feedforward(&pid, (elib_pid_val_t)20),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
+    CHECK_EQ(pid.node.saturated, 1);
+
+    CHECK_EQ(elib_pid_set_feedforward(&pid, (elib_pid_val_t)-20),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, -10);
+    CHECK_EQ(pid.node.saturated, -1);
+
+    CHECK_EQ(elib_pid_set_output_source(&pid, (elib_pid_output_source_t)5),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_pid_set_feedforward(NULL, 1),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_pid_set_output_source(NULL, ELIB_PID_OUTPUT_PID),
+             ELIB_PID_ERR_INVALID_PARAM);
 }
 
-static void test_inc_init_null_ctx(void) {
-    elib_pid_params_t p = make_inc_params();
-    assert(elib_pid_inc_init(NULL, &p) == ELIB_PID_ERR_INVALID_PARAM);
+static void test_ff_state_frozen(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+
+    cfg.kp = (elib_pid_val_t)0;
+    cfg.ki = (elib_pid_val_t)1;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(pid.integral, 10);
+
+    CHECK_EQ(elib_pid_set_feedforward(&pid, (elib_pid_val_t)2),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_set_output_source(&pid, ELIB_PID_OUTPUT_FEEDFORWARD),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 2);
+    CHECK_NEAR(pid.integral, 10);
+    CHECK_NEAR(pid.prev_error, 10);
+    CHECK_EQ(pid.first_step, 0);
+
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)99, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 2);
+    CHECK_NEAR(pid.integral, 10);
 }
 
-static void test_inc_init_null_params(void) {
-    elib_pid_inc_ctx_t ctx;
-    assert(elib_pid_inc_init(&ctx, NULL) == ELIB_PID_ERR_INVALID_PARAM);
+static void test_ff_preserved_by_config_and_reset(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_set_feedforward(&pid, (elib_pid_val_t)2),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_set_output_source(&pid, ELIB_PID_OUTPUT_FEEDFORWARD),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 2);
+
+    cfg.kp = (elib_pid_val_t)7;
+    CHECK_EQ(elib_pid_set_config(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(pid.source, ELIB_PID_OUTPUT_FEEDFORWARD);
+    CHECK_NEAR(pid.feedforward, 2);
+    CHECK_NEAR(pid.cfg.kp, 7);
+
+    CHECK_EQ(elib_pid_set_gains(&pid, (elib_pid_val_t)3,
+                                (elib_pid_val_t)0, (elib_pid_val_t)0),
+             ELIB_PID_OK);
+    CHECK_EQ(pid.source, ELIB_PID_OUTPUT_FEEDFORWARD);
+    CHECK_NEAR(pid.feedforward, 2);
+
+    CHECK_EQ(elib_pid_reset(&pid), ELIB_PID_OK);
+    CHECK_EQ(pid.source, ELIB_PID_OUTPUT_FEEDFORWARD);
+    CHECK_NEAR(pid.feedforward, 2);
+    CHECK_EQ(pid.node.requires_parent, 0);
+
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 2);
+    CHECK_EQ(pid.node.has_output, 1);
 }
 
-/* both-zero delta limits: the classic silent zero-output trap */
-static void test_inc_delta_both_zero_refused(void) {
-    elib_pid_inc_ctx_t ctx;
-    elib_pid_params_t p = make_inc_params();
+static void test_ff_bypasses_parent(void)
+{
+    elib_pid_t outer;
+    elib_pid_t inner;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
 
-    p.delta_min = 0.0f;
-    p.delta_max = 0.0f;
-    assert(elib_pid_inc_init(&ctx, &p) == ELIB_PID_ERR_INVALID_PARAM);
+    cfg.kp = (elib_pid_val_t)1;
+    CHECK_EQ(elib_pid_init(&outer, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_init(&inner, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_attach(&outer.node, &inner.node), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&outer.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
 
-    /* and at runtime update too */
-    {
-        elib_pid_params_t base = make_inc_params();
-        assert(elib_pid_inc_init(&ctx, &base) == ELIB_PID_OK);
-        assert(elib_pid_inc_set_params(&ctx, &p)
-               == ELIB_PID_ERR_INVALID_PARAM);
-    }
+    CHECK_EQ(elib_pid_set_feedforward(&inner, (elib_pid_val_t)5),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_set_output_source(&inner,
+                                        ELIB_PID_OUTPUT_FEEDFORWARD),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_compute(&inner.node, (elib_pid_val_t)0, &out),
+             ELIB_PID_OK);
+    CHECK_NEAR(out, 5);
+    CHECK_EQ(elib_pid_compute(&inner, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 5);
+    CHECK_EQ(outer.node.has_output, 0);
+    CHECK_EQ(elib_ctrl_compute(&outer.node, (elib_pid_val_t)0, &out),
+             ELIB_PID_OK);
+
+    CHECK_EQ(elib_pid_set_output_source(&inner, ELIB_PID_OUTPUT_PID),
+             ELIB_PID_OK);
+    CHECK_EQ(inner.node.requires_parent, 1);
+    CHECK_EQ(inner.node.has_output, 0);
+    CHECK_EQ(elib_pid_compute(&inner, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
 }
 
-static void test_inc_delta_crossed_refused_at_runtime(void) {
-    elib_pid_inc_ctx_t ctx;
-    elib_pid_params_t p = make_inc_params();
-    assert(elib_pid_inc_init(&ctx, &p) == ELIB_PID_OK);
+static void test_parent_ready_rules(void)
+{
+    elib_pid_t outer;
+    elib_pid_t inner;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
 
-    p.delta_min = 10.0f;
-    p.delta_max = -10.0f;
-    assert(elib_pid_inc_set_params(&ctx, &p)
-           == ELIB_PID_ERR_INVALID_PARAM);
+    cfg.kp = (elib_pid_val_t)1;
+    CHECK_EQ(elib_pid_init(&outer, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_init(&inner, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_attach(&outer.node, &inner.node), ELIB_PID_OK);
+
+    CHECK_EQ(elib_pid_compute(&inner, (elib_pid_val_t)0, &out),
+             ELIB_PID_ERR_NOT_READY);
+    CHECK_EQ(inner.node.has_output, 0);
+
+    CHECK_EQ(elib_ctrl_set_setpoint(&outer.node, (elib_pid_val_t)0),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&outer, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&inner, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 0);
 }
 
-static void test_inc_compute_not_initialized(void) {
-    elib_pid_inc_ctx_t ctx;
-    elib_pid_val_t output;
-    (void)memset(&ctx, 0, sizeof(ctx));
-    assert(elib_pid_inc_compute(&ctx, 10.0f, 5.0f, &output)
-           == ELIB_PID_ERR_NOT_INITIALIZED);
+/* ---- cascade / custom nodes -------------------------------------------- */
+
+static void test_cascade_serial(void)
+{
+    elib_pid_t outer;
+    elib_pid_t inner;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+
+    cfg.kp = (elib_pid_val_t)1;
+    CHECK_EQ(elib_pid_init(&outer, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_init(&inner, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_attach(&outer.node, &inner.node), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&outer.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+
+    CHECK_EQ(elib_pid_compute(&outer, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
+    CHECK_EQ(elib_pid_compute(&inner, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
+
+    /* Inner runs more often than outer with the same parent output. */
+    CHECK_EQ(elib_pid_compute(&inner, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
+
+    CHECK_EQ(elib_pid_compute(&outer, (elib_pid_val_t)10, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 0);
+    CHECK_EQ(elib_pid_compute(&inner, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 0);
 }
 
-static void test_inc_compute_null_output(void) {
-    elib_pid_inc_ctx_t ctx;
-    elib_pid_params_t p = make_inc_params();
-    elib_pid_inc_init(&ctx, &p);
-    assert(elib_pid_inc_compute(&ctx, 10.0f, 5.0f, NULL)
-           == ELIB_PID_ERR_INVALID_PARAM);
+static void test_cascade_three_level(void)
+{
+    elib_pid_t a;
+    elib_pid_t b;
+    elib_pid_t c;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+
+    cfg.kp = (elib_pid_val_t)1;
+    CHECK_EQ(elib_pid_init(&a, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_init(&b, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_init(&c, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_attach(&a.node, &b.node), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_attach(&b.node, &c.node), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&a.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+
+    CHECK_EQ(elib_pid_compute(&a, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
+    CHECK_EQ(elib_pid_compute(&b, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
+    CHECK_EQ(elib_pid_compute(&c, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
 }
 
-static void test_inc_compute_first_step(void) {
-    elib_pid_inc_ctx_t ctx;
-    elib_pid_params_t p = make_inc_params();
-    p.kd = 0.0f;
-    elib_pid_inc_init(&ctx, &p);
+static void test_cascade_fanout(void)
+{
+    elib_pid_t outer;
+    elib_pid_t c1;
+    elib_pid_t c2;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
 
-    elib_pid_val_t output;
-    assert(elib_pid_inc_compute(&ctx, 10.0f, 5.0f, &output) == ELIB_PID_OK);
-    /* error=5, prev_error=0, prev2_error=0
-     * delta_P = 2*(5-0) = 10
-     * delta_I = 0.5*5*0.01 = 0.025
-     * delta_D = 0 (seeding AND kd=0)
-     * output = 0 + 10 + 0.025 = 10.025 */
-    assert(fabsf(output - 10.025f) < EPSILON);
+    CHECK_EQ(elib_pid_init(&outer, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_init(&c1, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_init(&c2, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_attach(&outer.node, &c1.node), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_attach(&outer.node, &c2.node), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&outer.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+
+    CHECK_EQ(elib_pid_compute(&outer, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&c1, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
+    CHECK_EQ(elib_pid_compute(&c2, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
 }
 
-static void test_inc_compute_output_clamped(void) {
-    elib_pid_inc_ctx_t ctx;
-    elib_pid_params_t p = make_inc_params();
-    p.kd = 0.0f;
-    p.out_max = 5.0f;
-    elib_pid_inc_init(&ctx, &p);
+static void test_cascade_custom_node(void)
+{
+    test_node_t shaper;
+    elib_pid_t inner;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
 
-    elib_pid_val_t output;
-    elib_pid_inc_compute(&ctx, 100.0f, 0.0f, &output);
-    assert(fabsf(output - 5.0f) < EPSILON);
+    test_node_init(&shaper, (elib_pid_val_t)5);
+    CHECK_EQ(elib_pid_init(&inner, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_attach(&shaper.node, &inner.node), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&shaper.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+
+    CHECK_EQ(elib_ctrl_compute(&shaper.node, (elib_pid_val_t)0, &out),
+             ELIB_PID_OK);
+    CHECK_NEAR(out, 15);
+    CHECK_EQ(elib_pid_compute(&inner, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 15);
 }
 
-static void test_inc_compute_delta_clamped(void) {
-    elib_pid_inc_ctx_t ctx;
-    elib_pid_params_t p = make_inc_params();
-    p.ki = 0.0f;
-    p.kd = 0.0f;
-    p.delta_min = -5.0f;
-    p.delta_max = 5.0f;
-    elib_pid_inc_init(&ctx, &p);
+static void test_fuzzy_tuning_external(void)
+{
+    elib_pid_t pid;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_val_t out;
+    elib_pid_val_t kp;
+    elib_pid_val_t ki;
+    elib_pid_val_t kd;
 
-    elib_pid_val_t output;
-    /* delta_P would be 2*10 = 20, clamped to +5 */
-    elib_pid_inc_compute(&ctx, 10.0f, 0.0f, &output);
-    assert(fabsf(output - 5.0f) < EPSILON);
+    cfg.kp = (elib_pid_val_t)1;
+    CHECK_EQ(elib_pid_init(&pid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_ctrl_set_setpoint(&pid.node, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 10);
 
-    /* setpoint collapses: delta_P = 2*(0-10) = -20, clamped to -5
-     * -> out = 0 */
-    elib_pid_inc_compute(&ctx, 0.0f, 0.0f, &output);
-    assert(fabsf(output - 0.0f) < EPSILON);
+    /* user fuzzy logic runs outside and updates gains before compute */
+    kp = (elib_pid_val_t)2;
+    ki = (elib_pid_val_t)0;
+    kd = (elib_pid_val_t)0;
+    CHECK_EQ(elib_pid_set_gains(&pid, kp, ki, kd), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 20);
 }
 
-static void test_inc_compute_dead_zone(void) {
-    elib_pid_inc_ctx_t ctx;
-    elib_pid_params_t p = make_inc_params();
-    p.kd = 0.0f;
-    p.dead_zone = 2.0f;
-    elib_pid_inc_init(&ctx, &p);
+int main(void)
+{
+    (void)setvbuf(stdout, NULL, _IONBF, 0);
 
-    elib_pid_val_t output;
-    /* error=1.0, within dead_zone=2.0 => error becomes 0 => delta_u=0
-     * => output=0 */
-    elib_pid_inc_compute(&ctx, 10.0f, 9.0f, &output);
-    assert(fabsf(output - 0.0f) < EPSILON);
-}
+    RUN_TEST(test_ctrl_init_errors);
+    RUN_TEST(test_ctrl_set_setpoint);
+    RUN_TEST(test_ctrl_attach_errors);
+    RUN_TEST(test_ctrl_compute_custom);
+    RUN_TEST(test_ctrl_parent_not_ready);
+    RUN_TEST(test_ctrl_error_clears_output);
+    RUN_TEST(test_ctrl_detach);
+    RUN_TEST(test_ctrl_splice);
+    RUN_TEST(test_ctrl_fanout);
 
-static void test_inc_compute_natural_anti_windup(void) {
-    elib_pid_inc_ctx_t ctx;
-    elib_pid_params_t p = make_inc_params();
-    p.kd = 0.0f;
-    p.out_max = 10.0f;
-    p.out_min = -10.0f;
-    elib_pid_inc_init(&ctx, &p);
+    RUN_TEST(test_pid_init_errors);
+    RUN_TEST(test_pid_init_state);
+    RUN_TEST(test_pid_set_config);
+    RUN_TEST(test_pid_set_gains);
 
-    elib_pid_val_t output;
-    /* Run many steps with large error - output should stay clamped */
-    for (int i = 0; i < 1000; i++) {
-        elib_pid_inc_compute(&ctx, 100.0f, 0.0f, &output);
-    }
-    assert(output <= 10.0f + EPSILON);
-    /* Incremental PID naturally anti-winds up because prev_output is
-     * the clamped value */
-}
-
-static void test_inc_reset(void) {
-    elib_pid_inc_ctx_t ctx;
-    elib_pid_params_t p = make_inc_params();
-    elib_pid_inc_init(&ctx, &p);
-
-    elib_pid_val_t output;
-    elib_pid_inc_compute(&ctx, 10.0f, 5.0f, &output);
-
-    assert(elib_pid_inc_reset(&ctx) == ELIB_PID_OK);
-    assert(fabsf(ctx.prev_error - 0.0f) < EPSILON);
-    assert(fabsf(ctx.prev2_error - 0.0f) < EPSILON);
-    assert(fabsf(ctx.prev_output - 0.0f) < EPSILON);
-    assert(fabsf(ctx.prev_measurement - 0.0f) < EPSILON);
-    assert(fabsf(ctx.prev2_measurement - 0.0f) < EPSILON);
-    assert(ctx.bit_flags.first_step == 1);
-}
-
-static void test_inc_deinit(void) {
-    elib_pid_inc_ctx_t ctx;
-    elib_pid_params_t p = make_inc_params();
-    elib_pid_inc_init(&ctx, &p);
-
-    elib_pid_inc_deinit(&ctx);
-    assert(ctx.bit_flags.initialized == 0);
-
-    elib_pid_val_t output;
-    assert(elib_pid_inc_compute(&ctx, 10.0f, 5.0f, &output)
-           == ELIB_PID_ERR_NOT_INITIALIZED);
-}
-
-/* incremental, derivative on MEASUREMENT */
-static void test_inc_d_on_meas(void) {
-    elib_pid_inc_ctx_t ctx;
-    elib_pid_params_t p = make_inc_params();
-    p.ki = 0.0f;
-    p.kd = 0.1f;
-    p.d_on_meas = 1u;
-    elib_pid_inc_init(&ctx, &p);
-
-    elib_pid_val_t output;
-    /* step 1: seeding - D zero, delta_P = 2*(10-0) = 20 */
-    elib_pid_inc_compute(&ctx, 10.0f, 0.0f, &output);
-    assert(fabsf(output - 20.0f) < EPSILON);
-
-    /* step 2: setpoint jumps 10 -> 20, measurement still 0:
-     * d_raw = (2*0 - 0 - 0)/dt = 0, delta = P term only (20) */
-    elib_pid_inc_compute(&ctx, 20.0f, 0.0f, &output);
-    assert(fabsf(output - 40.0f) < EPSILON);
-
-    /* step 3: measurement jumps 0 -> 5:
-     * e = 15, d_raw = (2*0 - 5 - 0)/0.01 = -500, D = -50
-     * delta_P = 2*(15-20) = -10, delta = -60 => out = -20 */
-    elib_pid_inc_compute(&ctx, 20.0f, 5.0f, &output);
-    assert(fabsf(output - (-20.0f)) < EPSILON);
-}
-
-static void test_inc_d_filter(void) {
-    elib_pid_inc_ctx_t ctx;
-    elib_pid_params_t p = make_inc_params();
-    p.ki = 0.0f;
-    p.kd = 0.1f;
-    p.d_on_meas = 0u;
-    p.d_filter_fn = counting_d_filter_fn;
-    filter_calls = 0;
-    elib_pid_inc_init(&ctx, &p);
-
-    elib_pid_val_t output;
-    /* seeding: delta_P = 20, D = 0, filter not called */
-    elib_pid_inc_compute(&ctx, 10.0f, 0.0f, &output);
-    assert(fabsf(output - 20.0f) < EPSILON);
-    assert(filter_calls == 0);
-
-    /* measurement moves 0 -> 5: e goes 10 -> 5
-     * d_raw = (5 - 2*10 + 0)/0.01 = -1500, filtered -750, D = -75
-     * delta_P = 2*(5-10) = -10, delta = -85, out = 20-85 = -65 */
-    elib_pid_inc_compute(&ctx, 10.0f, 5.0f, &output);
-    assert(fabsf(output - (-65.0f)) < EPSILON);
-    assert(filter_calls == 1);
-
-    /* reset re-arms seeding, filter untouched */
-    assert(elib_pid_inc_reset(&ctx) == ELIB_PID_OK);
-    elib_pid_inc_compute(&ctx, 10.0f, 0.0f, &output);
-    assert(fabsf(output - 20.0f) < EPSILON);
-    assert(filter_calls == 1);
-}
-
-static void test_inc_set_params(void) {
-    elib_pid_inc_ctx_t ctx;
-    elib_pid_params_t p = make_inc_params();
-    p.kd = 0.0f;
-    elib_pid_inc_init(&ctx, &p);
-
-    elib_pid_val_t output;
-    elib_pid_inc_compute(&ctx, 10.0f, 5.0f, &output);
-    elib_pid_val_t out1 = output;
-
-    /* change kp at runtime */
-    elib_pid_params_t new_p = p;
-    new_p.kp = 4.0f;
-    assert(elib_pid_inc_set_params(&ctx, &new_p) == ELIB_PID_OK);
-
-    elib_pid_inc_compute(&ctx, 10.0f, 5.0f, &output);
-    /* output should differ from first call due to new kp */
-    assert(output != out1);
-}
-
-static void test_inc_set_params_not_initialized(void) {
-    elib_pid_inc_ctx_t ctx;
-    (void)memset(&ctx, 0, sizeof(ctx));
-    elib_pid_params_t p = make_inc_params();
-    assert(elib_pid_inc_set_params(&ctx, &p)
-           == ELIB_PID_ERR_NOT_INITIALIZED);
-}
-
-/*
- * Motor speed control scenario (closed-loop regression; parameter
- * set found and verified with the Python mirror - the old v1 numbers
- * (kp=2, ki=0.01, kd=0.5, dead_zone=0) LIMIT-CYCLE around error 836
- * and can never reach +/-10):
- * - PWM range: 0-4000 (0-100% duty cycle)
- * - Control period: 100ms (dt = 0.1)
- * - Max PWM step per cycle: 500 (delta limits = slew rate)
- * - Derivative on measurement, gate dead zone ±10
- * - Motor model: speed += pwm*0.1 - speed*0.05
- */
-static void test_inc_motor_speed_control(void) {
-    elib_pid_inc_ctx_t ctx;
-    elib_pid_params_t params = {
-        .kp = 1.0f,
-        .ki = 1.0f,
-        .kd = 0.1f,
-        .dt = 0.1f,
-        .dead_zone = 10.0f,
-        .out_min = 0.0f,
-        .out_max = 4000.0f,
-        .delta_min = -500.0f,
-        .delta_max = 500.0f,
-        .d_on_meas = 1u,        /* engineering default */
-        .d_filter_fn = NULL,
-        .d_filter_ctx = NULL,
-    };
-    elib_pid_inc_init(&ctx, &params);
-
-    elib_pid_val_t setpoint = 2000.0f;
-    elib_pid_val_t speed = 0.0f;
-    elib_pid_val_t pwm = 0.0f;
-
-    for (int i = 0; i < 2000; i++) {
-        elib_pid_val_t pid_out;
-        elib_pid_inc_compute(&ctx, setpoint, speed, &pid_out);
-
-        /* slew rate limit on top (application-side, like the README
-         * example) */
-        elib_pid_val_t delta = pid_out - pwm;
-        if (delta > 500.0f) delta = 500.0f;
-        if (delta < -500.0f) delta = -500.0f;
-        pwm += delta;
-
-        /* motor model: first-order response */
-        speed += pwm * 0.1f - speed * 0.05f;
-    }
-
-    elib_pid_val_t err = setpoint - speed;
-    assert(fabsf(err) <= 10.0f);
-}
-
-int main(void) {
-    printf("=== elib-pid tests ===\n\n");
-
-    /* Utility tests */
-    printf("--- Utility functions ---\n");
-    RUN_TEST(test_clamp_mid);
-    RUN_TEST(test_clamp_below_min);
-    RUN_TEST(test_clamp_above_max);
-    RUN_TEST(test_clamp_at_boundaries);
-    RUN_TEST(test_dead_zone_inside);
-    RUN_TEST(test_dead_zone_outside);
-    RUN_TEST(test_dead_zone_negative);
-    RUN_TEST(test_dead_zone_zero_width);
-    RUN_TEST(test_dead_zone_at_boundary);
-    RUN_TEST(test_params_valid_ok);
-    RUN_TEST(test_params_valid_null);
-    RUN_TEST(test_params_valid_bad_dt);
-    RUN_TEST(test_params_valid_bad_limits);
-    RUN_TEST(test_params_valid_equal_limits);
-    RUN_TEST(test_params_valid_negative_dead_zone);
-    RUN_TEST(test_delta_valid);
-
-    /* Position PID tests */
-    printf("\n--- Position PID ---\n");
-    RUN_TEST(test_pos_init_valid);
-    RUN_TEST(test_pos_init_null_ctx);
-    RUN_TEST(test_pos_init_null_params);
-    RUN_TEST(test_pos_init_bad_integral_limits);
-    RUN_TEST(test_pos_init_bad_sep_threshold);
-    RUN_TEST(test_pos_init_unknown_aw_bit_refused);
-    RUN_TEST(test_pos_ignores_delta_fields);
-    RUN_TEST(test_pos_compute_not_initialized);
-    RUN_TEST(test_pos_compute_null_output);
-    RUN_TEST(test_pos_compute_p_only);
-    RUN_TEST(test_pos_compute_output_clamped);
-    RUN_TEST(test_pos_compute_dead_zone);
-    RUN_TEST(test_pos_compute_integral_separation);
-    RUN_TEST(test_pos_compute_integral_accumulates);
-    RUN_TEST(test_pos_compute_anti_windup_clamp);
-    RUN_TEST(test_pos_compute_anti_windup_condition);
-    RUN_TEST(test_pos_d_on_error_kick);
-    RUN_TEST(test_pos_d_on_meas_no_setpoint_kick);
+    RUN_TEST(test_pos_p_only);
+    RUN_TEST(test_pos_integral);
+    RUN_TEST(test_pos_separation);
+    RUN_TEST(test_pos_aw_clamp);
+    RUN_TEST(test_pos_aw_condition);
+    RUN_TEST(test_pos_output_clamp);
+    RUN_TEST(test_pos_dead_zone);
+    RUN_TEST(test_pos_derivative_error);
+    RUN_TEST(test_pos_derivative_measurement);
+    RUN_TEST(test_pos_derivative_filter);
     RUN_TEST(test_pos_reset);
-    RUN_TEST(test_pos_reset_rearms_seeding);
-    RUN_TEST(test_pos_deinit);
-    RUN_TEST(test_pos_d_filter);
-    RUN_TEST(test_pos_set_params);
-    RUN_TEST(test_pos_set_params_not_initialized);
 
-    /* Incremental PID tests */
-    printf("\n--- Incremental PID ---\n");
-    RUN_TEST(test_inc_init_valid);
-    RUN_TEST(test_inc_init_null_ctx);
-    RUN_TEST(test_inc_init_null_params);
-    RUN_TEST(test_inc_delta_both_zero_refused);
-    RUN_TEST(test_inc_delta_crossed_refused_at_runtime);
-    RUN_TEST(test_inc_compute_not_initialized);
-    RUN_TEST(test_inc_compute_null_output);
-    RUN_TEST(test_inc_compute_first_step);
-    RUN_TEST(test_inc_compute_output_clamped);
-    RUN_TEST(test_inc_compute_delta_clamped);
-    RUN_TEST(test_inc_compute_dead_zone);
-    RUN_TEST(test_inc_compute_natural_anti_windup);
-    RUN_TEST(test_inc_d_on_meas);
+    RUN_TEST(test_inc_first_step);
+    RUN_TEST(test_inc_delta_clamp);
+    RUN_TEST(test_inc_output_clamp);
+    RUN_TEST(test_inc_derivative);
     RUN_TEST(test_inc_reset);
-    RUN_TEST(test_inc_deinit);
-    RUN_TEST(test_inc_d_filter);
-    RUN_TEST(test_inc_set_params);
-    RUN_TEST(test_inc_set_params_not_initialized);
-    RUN_TEST(test_inc_motor_speed_control);
 
-    printf("\n%d/%d tests passed\n", tests_passed, tests_run);
-    return (tests_passed == tests_run) ? 0 : 1;
+    RUN_TEST(test_ff_output_and_clamp);
+    RUN_TEST(test_ff_state_frozen);
+    RUN_TEST(test_ff_preserved_by_config_and_reset);
+    RUN_TEST(test_ff_bypasses_parent);
+    RUN_TEST(test_parent_ready_rules);
+
+    RUN_TEST(test_cascade_serial);
+    RUN_TEST(test_cascade_three_level);
+    RUN_TEST(test_cascade_fanout);
+    RUN_TEST(test_cascade_custom_node);
+    RUN_TEST(test_fuzzy_tuning_external);
+
+    if (g_failures == 0) {
+        printf("ALL PASSED (%d checks)\n", g_checks);
+        return 0;
+    }
+    printf("FAILED: %d failure(s) out of %d checks\n", g_failures, g_checks);
+    return 1;
 }

@@ -1,23 +1,25 @@
-/* elib_pid.h - PID controller (position & incremental), single umbrella
+/* elib_pid.h - tree-structured PID controller
  *
- * Rules of the game:
- *  - zero dynamic memory: every controller context is user allocated
- *    and self contained; no globals anywhere in the library
- *  - both modes share one parameter structure (copied in at init and
- *    on runtime update); the derivative can run on the error
- *    (classic form) or on the measurement ("derivative first",
- *    no setpoint kick) via d_on_meas - the measurement form is the
- *    engineering default worth picking for moving setpoints
- *  - the first step after init/reset is a seeding step: the derivative
- *    term evaluates to zero (no imaginary history, no startup impulse)
- *    and the error/measurement history is only recorded from there on
- *  - gates on inputs: every documented invalid configuration is
- *    rejected at init AND at runtime parameter update - the library
- *    never silently interpolates a nonsense parameter into defined
- *    behavior
- *  - value type is configurable (ELIB_PID_VAL_T, default float);
- *    only the four basic arithmetic operations are used, so fixed
- *    point types need no function-call shims
+ * Design rules:
+ *  - A PID controller is one node of a control forest. A single PID is just a
+ *    root node with no parent/children. A serial cascade attaches a child to
+ *    its upstream parent; the parent's last_output becomes the child's
+ *    setpoint. A parent may have several children (parallel inner loops); its
+ *    output is broadcast to all of them.
+ *  - There is no tree-wide compute. The application calls compute on each node
+ *    at its own rate and passes that node's own measurement. Every node keeps
+ *    its own dt. The library has no timer and no scheduler.
+ *  - Zero dynamic memory and no global state: nodes, configurations and user
+ *    state are statically allocated by the caller.
+ *  - The base node (elib_ctrl_node_t) is generic: arbitrary user algorithms can
+ *    occupy tree positions through a compute callback. This library implements
+ *    only PID (position and incremental); fuzzy/feedforward algorithms stay in
+ *    user code.
+ *  - A PID node outputs either its PID result or a persistent user supplied
+ *    alternate value (feedforward/open-loop), selected at runtime.
+ *  - A child that consumes the parent setpoint requires a valid parent output
+ *    (parent->has_output). Clearing requires_parent opts out; PID feedforward
+ *    mode clears it automatically.
  */
 #ifndef ELIB_PID_H
 #define ELIB_PID_H
@@ -29,214 +31,237 @@
 extern "C" {
 #endif
 
-#define ELIB_PID_VERSION "2.0.0"
+#define ELIB_PID_VERSION "3.0.0"
 
-/* ---- value type configuration ----
- *
- * Auto-completes when undefined to float. Override with -D for your
- * own type (fixed point, double, ...) as long as it supports the four
- * basic arithmetic operations and comparisons. */
+/* Auto-completes when undefined to float. Override with -D for another type
+ * (fixed point, double, ...) supporting the four basic arithmetic operations
+ * and comparisons. */
 #ifndef ELIB_PID_VAL_T
 #define ELIB_PID_VAL_T float
 #endif
 
 typedef ELIB_PID_VAL_T elib_pid_val_t;
 
-/* ---- error codes (shared by both modes) ---- */
-
 typedef enum {
     ELIB_PID_OK = 0,
-    ELIB_PID_ERR_INVALID_PARAM,   /* init/update rejected bad arguments */
-    ELIB_PID_ERR_NOT_INITIALIZED  /* API called before a valid init */
+    ELIB_PID_ERR_INVALID_PARAM,   /* bad argument or rejected configuration */
+    ELIB_PID_ERR_NOT_INITIALIZED, /* controller/node not initialized */
+    ELIB_PID_ERR_NOT_READY,       /* parent has no valid output yet */
+    ELIB_PID_ERR_NOT_ROOT         /* setpoint set on an attached node */
 } elib_pid_err_t;
 
 /* ---- derivative filter callback (incomplete differentiation) ----
  *
- * Receives the RAW derivative (before the kd multiplication), the
- * control period, and the user context; returns the filtered value.
- * Called once per step while kd != 0 and history exists (never on the
- * seeding step, so the filter state is not disturbed by a zero-in
- * kick). NULL = no filtering. */
-typedef elib_pid_val_t (*elib_pid_d_filter_fn)(
-    elib_pid_val_t raw_d,
-    elib_pid_val_t dt,
-    void *user_ctx
-);
+ * Receives the raw derivative (before kd multiplication), the control period
+ * and the user context; returns the filtered value. Called once per step while
+ * kd != 0 and history exists (never on the seeding step). NULL = no filter. */
+typedef elib_pid_val_t (*elib_pid_d_filter_fn)(elib_pid_val_t raw_d,
+                                               elib_pid_val_t dt,
+                                               void *user_ctx);
 
-/* ---- shared parameters (both modes) ----
- *
- * Copied into the controller context at init and on set_params, so the
- * structure may live on the caller's stack.
- *
- * delta_min/delta_max only apply to the INCREMENTAL controller: they
- * clamp each increment. Both zero is REJECTED (silent zero-output
- * trap); to disable the rate limit use explicit extreme values.
- * Position mode ignores them.
- *
- * d_on_meas nonzero selects derivative on measurement; zero selects
- * derivative on the error. */
-typedef struct {
-    elib_pid_val_t kp;                  /* Proportional gain */
-    elib_pid_val_t ki;                  /* Integral gain */
-    elib_pid_val_t kd;                  /* Derivative gain */
-    elib_pid_val_t dt;                  /* Time step, must be > 0 */
-    elib_pid_val_t dead_zone;           /* Dead zone width (>= 0, symmetric) */
-    elib_pid_val_t out_min;             /* Output lower limit */
-    elib_pid_val_t out_max;             /* Output upper limit, must be > out_min */
-    elib_pid_val_t delta_min;           /* Incremental PID: increment lower
-                                             limit; not both-zero with
-                                             delta_max */
-    elib_pid_val_t delta_max;           /* Incremental PID: increment upper
-                                             limit */
-    uint8_t        d_on_meas;           /* nonzero = derivative on
-                                             measurement (no setpoint kick) */
-    elib_pid_d_filter_fn d_filter_fn;   /* Derivative filter callback,
-                                             NULL = no filter */
-    void *d_filter_ctx;                 /* Derivative filter user context */
-} elib_pid_params_t;
-
-/* ================================================================
- * Position PID
- * ================================================================ */
-
-/* Anti-windup mode (bitmask, combinable; exactly these two bits) */
+/* Position-mode anti-windup bits (combinable; unknown bits are rejected). */
 typedef enum {
-    ELIB_PID_POS_AW_CLAMP     = (1 << 0),  /* Integral clamping */
-    ELIB_PID_POS_AW_CONDITION = (1 << 1),  /* Conditional integration */
-} elib_pid_pos_anti_windup_t;
+    ELIB_PID_AW_CLAMP     = (1 << 0),  /* clamp the integral */
+    ELIB_PID_AW_CONDITION = (1 << 1)   /* roll back integration when the
+                                            unclamped output is out of range */
+} elib_pid_anti_windup_t;
 
-/* Position PID context (statically allocated by user) */
+#define ELIB_PID_AW_MASK \
+    ((uint8_t)(ELIB_PID_AW_CLAMP | ELIB_PID_AW_CONDITION))
+
+typedef enum {
+    ELIB_PID_MODE_POSITION = 0,
+    ELIB_PID_MODE_INCREMENTAL = 1
+} elib_pid_mode_t;
+
+/* Shared PID configuration. It is copied into the controller at init and on
+ * set_config; the mode is fixed after init and cannot be changed at runtime.
+ *
+ * Always validated:
+ *  - mode is one of the two modes; dt > 0; out_min < out_max; dead_zone >= 0;
+ *    anti_windup only contains defined bits.
+ * Position mode also validates: integral_min < integral_max;
+ * integral_sep_threshold >= 0. delta limits are ignored.
+ * Incremental mode also validates: delta_min <= delta_max; delta_min and
+ * delta_max must not both be zero. Integral fields are ignored.
+ *
+ * The delta fields reject the silent zero-output trap: clamp(delta,0,0) would
+ * freeze the controller forever. To disable the rate limit use explicit large
+ * values. */
 typedef struct {
-    elib_pid_params_t params;
-    elib_pid_val_t integral;                /* Integral accumulator */
-    elib_pid_val_t integral_min;            /* Integral clamp lower limit */
-    elib_pid_val_t integral_max;            /* Integral clamp upper limit */
-    elib_pid_val_t integral_sep_threshold;  /* Integral separation threshold */
-    elib_pid_val_t prev_error;              /* Previous (dead-zone) error */
-    elib_pid_val_t prev_measurement;        /* Previous measurement
-                                                 (derivative on measurement) */
-    struct {
-        uint8_t anti_windup_mode : 2; /* Validated anti-windup bitmask */
-        uint8_t initialized      : 1;
-        uint8_t first_step       : 1; /* Seeding step pending */
-    } bit_flags;
-} elib_pid_pos_ctx_t;
+    elib_pid_mode_t mode;
 
-/**
- * @brief Initialize position PID controller
- * @param ctx User-allocated context pointer
- * @param params PID parameters (copied into context)
- * @param integral_min Integral clamp lower limit
- * @param integral_max Integral clamp upper limit
- * @param integral_sep_threshold Integral separation threshold (>= 0)
- * @param anti_windup_mode Anti-windup bitmask (CLAMP|CONDITION, 0 = off)
- * @return elib_pid_err_t error code
- */
-elib_pid_err_t elib_pid_pos_init(elib_pid_pos_ctx_t *ctx,
-                                 const elib_pid_params_t *params,
-                                 elib_pid_val_t integral_min,
-                                 elib_pid_val_t integral_max,
-                                 elib_pid_val_t integral_sep_threshold,
-                                 uint8_t anti_windup_mode);
+    elib_pid_val_t kp;
+    elib_pid_val_t ki;
+    elib_pid_val_t kd;
+    elib_pid_val_t dt;                  /* actual control period, > 0 */
 
-/**
- * @brief Deinitialize position PID controller
- * @param ctx Context pointer
- */
-void elib_pid_pos_deinit(elib_pid_pos_ctx_t *ctx);
+    elib_pid_val_t dead_zone;           /* symmetric gate, >= 0; 0 disables */
+    elib_pid_val_t out_min;
+    elib_pid_val_t out_max;
 
-/**
- * @brief Reset internal state (integral, error/measurement history,
- *        re-arm the seeding step)
- * @param ctx Context pointer
- * @return elib_pid_err_t error code
- */
-elib_pid_err_t elib_pid_pos_reset(elib_pid_pos_ctx_t *ctx);
+    /* incremental mode */
+    elib_pid_val_t delta_min;
+    elib_pid_val_t delta_max;
 
-/**
- * @brief Update PID parameters at runtime (e.g. for fuzzy PID tuning)
- * @param ctx Context pointer
- * @param params New PID parameters (copied into context)
- * @return elib_pid_err_t error code
- */
-elib_pid_err_t elib_pid_pos_set_params(elib_pid_pos_ctx_t *ctx,
-                                       const elib_pid_params_t *params);
+    /* position mode */
+    elib_pid_val_t integral_min;
+    elib_pid_val_t integral_max;
+    elib_pid_val_t integral_sep_threshold; /* 0 = no separation */
+    uint8_t        anti_windup;
 
-/**
- * @brief Compute one step of position PID
- * @param ctx Context pointer
- * @param setpoint Target value
- * @param measurement Current value
- * @param output Output pointer
- * @return elib_pid_err_t error code
- */
-elib_pid_err_t elib_pid_pos_compute(elib_pid_pos_ctx_t *ctx,
-                                    elib_pid_val_t setpoint,
-                                    elib_pid_val_t measurement,
-                                    elib_pid_val_t *output);
+    uint8_t        d_on_meas;           /* nonzero: D on measurement */
+    elib_pid_d_filter_fn d_filter_fn;   /* NULL = no filter */
+    void          *d_filter_ctx;
+} elib_pid_config_t;
 
 /* ================================================================
- * Incremental PID
+ * Generic control node
  * ================================================================ */
 
-/* Incremental PID context (statically allocated by user) */
-typedef struct {
-    elib_pid_params_t params;
-    elib_pid_val_t prev_error;        /* e(k-1)                             */
-    elib_pid_val_t prev2_error;       /* e(k-2), derivative on error        */
-    elib_pid_val_t prev_output;       /* u(k-1)                             */
-    elib_pid_val_t prev_measurement;  /* m(k-1), derivative on measurement  */
-    elib_pid_val_t prev2_measurement; /* m(k-2), derivative on measurement  */
-    struct {
-        uint8_t initialized : 1;
-        uint8_t first_step  : 1;      /* Seeding step pending */
-    } bit_flags;
-} elib_pid_inc_ctx_t;
+typedef struct elib_ctrl_node elib_ctrl_node_t;
 
-/**
- * @brief Initialize incremental PID controller
- * @param ctx User-allocated context pointer
- * @param params PID parameters (copied into context)
- * @return elib_pid_err_t error code
- */
-elib_pid_err_t elib_pid_inc_init(elib_pid_inc_ctx_t *ctx,
-                                 const elib_pid_params_t *params);
+/* User/PID compute implementation. setpoint is the effective setpoint
+ * (parent->last_output for a child, node->setpoint for a root). The callback
+ * must write *output on success and may set node->saturated. */
+typedef elib_pid_err_t (*elib_ctrl_compute_fn)(
+    elib_ctrl_node_t *node,
+    elib_pid_val_t setpoint,
+    elib_pid_val_t measurement,
+    elib_pid_val_t *output);
 
-/**
- * @brief Deinitialize incremental PID controller
- * @param ctx Context pointer
- */
-void elib_pid_inc_deinit(elib_pid_inc_ctx_t *ctx);
+/* One node of the control forest. All storage is caller supplied.
+ *
+ * Fields maintained by the library: setpoint (via set_setpoint),
+ * last_output, saturated, has_output, requires_parent (except that custom
+ * nodes may clear it), parent/first_child/next_sibling.
+ * ctx belongs to the implementation: a PID node points it at its elib_pid_t;
+ * a user node can use it for its own state. */
+struct elib_ctrl_node {
+    elib_pid_val_t setpoint;       /* root only: external setpoint */
+    elib_pid_val_t last_output;    /* last successful compute result */
+    int8_t         saturated;      /* -1 low clamp, 0 none, +1 high clamp */
+    uint8_t        has_output;     /* last compute succeeded */
+    uint8_t        requires_parent;/* 1: parent must have valid output */
+    elib_ctrl_node_t *parent;
+    elib_ctrl_node_t *first_child;
+    elib_ctrl_node_t *next_sibling;
+    elib_ctrl_compute_fn compute;  /* NULL until initialized */
+    void *ctx;
+};
 
-/**
- * @brief Reset internal state (error/measurement/output history,
- *        re-arm the seeding step; note the output restarts from 0)
- * @param ctx Context pointer
- * @return elib_pid_err_t error code
- */
-elib_pid_err_t elib_pid_inc_reset(elib_pid_inc_ctx_t *ctx);
+/* Initialize a generic node: clears all fields, sets compute/ctx and
+ * requires_parent = 1. A node must be initialized before attach.
+ * Returns INVALID_PARAM for NULL node/compute. */
+elib_pid_err_t elib_ctrl_init(elib_ctrl_node_t *node,
+                              elib_ctrl_compute_fn compute,
+                              void *ctx);
 
-/**
- * @brief Update PID parameters at runtime (e.g. for fuzzy PID tuning)
- * @param ctx Context pointer
- * @param params New PID parameters (copied into context)
- * @return elib_pid_err_t error code
- */
-elib_pid_err_t elib_pid_inc_set_params(elib_pid_inc_ctx_t *ctx,
-                                       const elib_pid_params_t *params);
+/* Attach child below parent as the last child. Rejects NULL/self/already
+ * attached/cycle and nodes without compute. Does not compute or reset states;
+ * the new setpoint source takes effect on the next child compute. */
+elib_pid_err_t elib_ctrl_attach(elib_ctrl_node_t *parent,
+                                elib_ctrl_node_t *child);
 
-/**
- * @brief Compute one step of incremental PID
- * @param ctx Context pointer
- * @param setpoint Target value
- * @param measurement Current value
- * @param output Output pointer
- * @return elib_pid_err_t error code
- */
-elib_pid_err_t elib_pid_inc_compute(elib_pid_inc_ctx_t *ctx,
-                                    elib_pid_val_t setpoint,
-                                    elib_pid_val_t measurement,
-                                    elib_pid_val_t *output);
+/* Detach child from its parent; the child becomes a root. No-op for a root.
+ * The child keeps its own children. */
+elib_pid_err_t elib_ctrl_detach(elib_ctrl_node_t *child);
+
+/* Remove node from the tree while keeping its children in place: the node's
+ * children are re-parented to the node's parent (or become roots when the node
+ * was a root), and the node becomes a leaf root. No state is reset. */
+elib_pid_err_t elib_ctrl_splice_out(elib_ctrl_node_t *node);
+
+/* Set the external setpoint of a root node. Returns NOT_ROOT when the node has
+ * a parent; a root's setpoint may be 0. */
+elib_pid_err_t elib_ctrl_set_setpoint(elib_ctrl_node_t *node,
+                                      elib_pid_val_t sp);
+
+/* Run one step of the node. Resolves setpoint (parent output or own), enforces
+ * parent validity when requires_parent != 0, invokes node->compute, stores
+ * last_output and sets/clears has_output. On any error has_output is cleared.
+ * has_output is set only by a successful compute. */
+elib_pid_err_t elib_ctrl_compute(elib_ctrl_node_t *node,
+                                 elib_pid_val_t measurement,
+                                 elib_pid_val_t *output);
+
+/* ================================================================
+ * PID node
+ * ================================================================ */
+
+typedef enum {
+    ELIB_PID_OUTPUT_PID = 0,          /* default: PID result */
+    ELIB_PID_OUTPUT_FEEDFORWARD = 1   /* alternate value, PID skipped */
+} elib_pid_output_source_t;
+
+/* A unified PID controller. The node member is the tree handle: use
+ * &pid.node for elib_ctrl_* operations. kp/ki/kd are shared by both modes. */
+typedef struct elib_pid {
+    elib_ctrl_node_t node;
+
+    elib_pid_config_t cfg;
+
+    /* position state */
+    elib_pid_val_t integral;
+
+    /* shared/incremental history */
+    elib_pid_val_t prev_error;
+    elib_pid_val_t prev2_error;
+    elib_pid_val_t prev_measurement;
+    elib_pid_val_t prev2_measurement;
+    elib_pid_val_t prev_output;
+
+    /* feedforward/open-loop output */
+    elib_pid_val_t feedforward;
+
+    uint8_t initialized;
+    uint8_t first_step;
+    elib_pid_output_source_t source;
+} elib_pid_t;
+
+/* Initialize a PID node. Validates cfg completely; mode is fixed afterwards.
+ * Clears all PID/feedforward state and selects the PID output source.
+ * The node must not be linked yet. */
+elib_pid_err_t elib_pid_init(elib_pid_t *pid, const elib_pid_config_t *cfg);
+
+/* Mark the PID uninitialized; tree links are not changed. */
+void elib_pid_deinit(elib_pid_t *pid);
+
+/* Reset PID internal state (integral, derivative history, incremental output,
+ * seeding step) and clear the node output validity. Keeps configuration,
+ * feedforward value and output source. */
+elib_pid_err_t elib_pid_reset(elib_pid_t *pid);
+
+/* Replace the full configuration. Validates it; refuses a mode change.
+ * Does not reset PID state, feedforward value or output source. */
+elib_pid_err_t elib_pid_set_config(elib_pid_t *pid,
+                                   const elib_pid_config_t *cfg);
+
+/* Update only kp/ki/kd (no other field). Does not reset state. */
+elib_pid_err_t elib_pid_set_gains(elib_pid_t *pid,
+                                  elib_pid_val_t kp,
+                                  elib_pid_val_t ki,
+                                  elib_pid_val_t kd);
+
+/* Store the persistent alternate output value. It is used only while the
+ * output source is ELIB_PID_OUTPUT_FEEDFORWARD; setting it does not change the
+ * source. The value is not cleared by compute/reset/config updates. */
+elib_pid_err_t elib_pid_set_feedforward(elib_pid_t *pid,
+                                        elib_pid_val_t feedforward);
+
+/* Select PID or alternate output. In feedforward mode compute outputs
+ * clamp(feedforward, out_min, out_max), skips P/I/D (PID state is frozen) and
+ * ignores the parent setpoint requirement. Switching source clears the node's
+ * has_output until the next successful compute. */
+elib_pid_err_t elib_pid_set_output_source(elib_pid_t *pid,
+                                          elib_pid_output_source_t source);
+
+/* Run one PID step. In PID mode a child needs a parent with has_output;
+ * returns NOT_READY otherwise (and clears has_output). In feedforward mode the
+ * parent is not required and PID state is untouched. */
+elib_pid_err_t elib_pid_compute(elib_pid_t *pid,
+                                elib_pid_val_t measurement,
+                                elib_pid_val_t *output);
 
 #ifdef __cplusplus
 }
