@@ -4,7 +4,7 @@
 
 A tree-structured embedded PID control library: a single loop is a tree with one node, and a serial cascade or parallel inner loops form a forest through parent/child links. C99, zero dynamic memory, no global state, configurable value type (float by default).
 
-Current version: **3.0.0** (`ELIB_PID_VERSION`).
+Current version: **3.1.0** (`ELIB_PID_VERSION`).
 
 ## Features
 
@@ -76,7 +76,7 @@ elib_pid_config_t cfg = {
 };
 
 elib_pid_init(&pid, &cfg);                        /* one-time configuration */
-elib_ctrl_set_setpoint(&pid.node, 1000.0f);       /* root external setpoint */
+elib_pid_set_setpoint(&pid, 1000.0f);       /* root external setpoint */
 
 elib_pid_val_t out;
 elib_pid_compute(&pid, position_measurement(), &out);
@@ -97,7 +97,7 @@ elib_pid_config_t cfg = {
 };
 
 elib_pid_init(&speed, &cfg);
-elib_ctrl_set_setpoint(&speed.node, 1000.0f);
+elib_pid_set_setpoint(&speed, 1000.0f);
 elib_pid_compute(&speed, encoder_speed(), &pwm);
 ```
 
@@ -109,8 +109,8 @@ elib_pid_compute(&speed, encoder_speed(), &pwm);
 elib_pid_t speed, current;
 /* initialize both nodes, each with its own dt / limits / gains */
 
-elib_ctrl_attach(&speed.node, &current.node);
-elib_ctrl_set_setpoint(&speed.node, 1000.0f);
+elib_pid_attach(&speed, &current);
+elib_pid_set_setpoint(&speed, 1000.0f);
 
 /* Let the outer loop compute once before startup so the chain has a valid output */
 elib_pid_val_t u_speed;
@@ -129,11 +129,11 @@ elib_pid_compute(&current, phase_current(), &pwm);
 ### One outer loop, several parallel inner loops
 
 ```c
-elib_ctrl_attach(&speed.node, &current_a.node);
-elib_ctrl_attach(&speed.node, &current_b.node);
+elib_pid_attach(&speed, &current_a);
+elib_pid_attach(&speed, &current_b);
 ```
 
-The parent output is broadcast to all children; each child uses its own measurement and its own `dt`/rate. An inner loop that needs its own independent setpoint (for example the d-axis of FOC) is not attached; it remains a separate root and is set with `elib_ctrl_set_setpoint()`.
+The parent output is broadcast to all children; each child uses its own measurement and its own `dt`/rate. An inner loop that needs its own independent setpoint (for example the d-axis of FOC) is not attached; it remains a separate root and is set with `elib_pid_set_setpoint()`.
 
 ## Feedforward Alternate Output (open-loop startup/manual)
 
@@ -148,7 +148,7 @@ elib_pid_val_t pwm;
 elib_pid_compute(&current, phase_current(), &pwm);
 
 /* Once the speed outer loop is ready */
-elib_ctrl_set_setpoint(&speed.node, 1000.0f);
+elib_pid_set_setpoint(&speed, 1000.0f);
 elib_pid_val_t u;
 elib_pid_compute(&speed, encoder_speed(), &u);
 
@@ -268,12 +268,18 @@ Incremental additionally validates: `delta_min <= delta_max` and they must not b
 | `elib_pid_set_feedforward(pid, ff)` | Store the persistent alternate output value |
 | `elib_pid_set_output_source(pid, source)` | Switch between PID and FF alternate output |
 | `elib_pid_compute(pid, measurement, output)` | Run one step; PID mode checks the parent, FF mode does not need it |
+| `elib_pid_set_setpoint(pid, sp)` | PID root setpoint; passes `&pid->node` to the generic API internally |
+| `elib_pid_attach(parent, child)` | PID-to-PID attach; mixed custom-node trees still use `elib_ctrl_attach` |
+| `elib_pid_detach(pid)` | Detach a PID's parent link |
+| `elib_pid_splice_out(pid)` | PID-handle form of `elib_ctrl_splice_out` |
+
+PID-to-PID tree operations use these PID-handle wrappers, which internally take `&pid->node`. Custom nodes and mixed PID/custom topologies still use `elib_ctrl_*` with node pointers.
 
 Error codes: `ELIB_PID_OK`, `ELIB_PID_ERR_INVALID_PARAM`, `ELIB_PID_ERR_NOT_INITIALIZED`, `ELIB_PID_ERR_NOT_READY`, `ELIB_PID_ERR_NOT_ROOT`.
 
 ## Behavior Rules
 
-- **A single loop is a one-node tree**: the root has no parent; set its external setpoint with `elib_ctrl_set_setpoint(&pid.node, sp)`;
+- **A single loop is a one-node tree**: the root has no parent; set its external setpoint with `elib_pid_set_setpoint(&pid, sp)`;
 - **Child setpoint**: always `parent->last_output`; the child's own `setpoint` is unused and setting it returns `NOT_ROOT`;
 - **Parent validity**: with `requires_parent == 1` and a parent without `has_output`, compute returns `NOT_READY`; any compute failure clears that node's `has_output`;
 - **Saturation flag**: `saturated` is the clamping direction of the last output (-1 low limit, 0 not clamped, +1 high limit); the library does not automatically freeze the parent based on it; the application/custom node decides;
@@ -311,7 +317,7 @@ Coverage: generic node/topology (attach, detach, splice, fan-out, parent validit
 v3 is breaking:
 
 - v2's `elib_pid_pos_*` / `elib_pid_inc_*` APIs and their separate `ctx` types are merged into `elib_pid_*` + `elib_pid_t`; the mode is `elib_pid_config_t.mode`;
-- `compute` no longer takes a setpoint: a root uses `elib_ctrl_set_setpoint(&pid.node, sp)` and a child automatically uses the parent's output;
+- `compute` no longer takes a setpoint: a root uses `elib_pid_set_setpoint(&pid, sp)` and a child automatically uses the parent's output;
 - v2's `elib_pid_pos_ctx_t` / `elib_pid_inc_ctx_t` and the old headers are removed;
 - anti-windup flags are renamed to `ELIB_PID_AW_CLAMP` / `ELIB_PID_AW_CONDITION`;
 - new tree base `elib_ctrl_node_t`, `elib_ctrl_*` APIs, `elib_pid_set_gains`, `elib_pid_set_feedforward` and `elib_pid_set_output_source`.

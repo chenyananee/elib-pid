@@ -1068,6 +1068,50 @@ static void test_parent_ready_rules(void)
 
 /* ---- cascade / custom nodes -------------------------------------------- */
 
+static void test_pid_wrappers(void)
+{
+    elib_pid_t outer;
+    elib_pid_t mid;
+    elib_pid_t inner;
+    elib_pid_config_t cfg = position_config();
+
+    CHECK_EQ(elib_pid_init(&outer, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_init(&mid, &cfg), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_init(&inner, &cfg), ELIB_PID_OK);
+
+    CHECK_EQ(elib_pid_attach(&outer, &mid), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_attach(&mid, &inner), ELIB_PID_OK);
+    CHECK(mid.node.parent == &outer.node);
+    CHECK(inner.node.parent == &mid.node);
+
+    CHECK_EQ(elib_pid_set_setpoint(&outer, (elib_pid_val_t)10),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_set_setpoint(&mid, (elib_pid_val_t)10),
+             ELIB_PID_ERR_NOT_ROOT);
+    CHECK_EQ(elib_pid_attach(&outer, &mid),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_pid_attach(&mid, &mid),
+             ELIB_PID_ERR_INVALID_PARAM);
+
+    CHECK_EQ(elib_pid_splice_out(&mid), ELIB_PID_OK);
+    CHECK(mid.node.parent == NULL);
+    CHECK(mid.node.first_child == NULL);
+    CHECK(inner.node.parent == &outer.node);
+
+    CHECK_EQ(elib_pid_detach(&inner), ELIB_PID_OK);
+    CHECK(inner.node.parent == NULL);
+    CHECK(outer.node.first_child == NULL);
+
+    CHECK_EQ(elib_pid_set_setpoint(NULL, (elib_pid_val_t)1),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_pid_attach(NULL, &mid),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_pid_attach(&outer, NULL),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_pid_detach(NULL), ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_pid_splice_out(NULL), ELIB_PID_ERR_INVALID_PARAM);
+}
+
 static void test_cascade_serial(void)
 {
     elib_pid_t outer;
@@ -1233,6 +1277,7 @@ int main(void)
     RUN_TEST(test_ff_bypasses_parent);
     RUN_TEST(test_parent_ready_rules);
 
+    RUN_TEST(test_pid_wrappers);
     RUN_TEST(test_cascade_serial);
     RUN_TEST(test_cascade_three_level);
     RUN_TEST(test_cascade_fanout);

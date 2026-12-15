@@ -31,7 +31,7 @@
 extern "C" {
 #endif
 
-#define ELIB_PID_VERSION "3.0.0"
+#define ELIB_PID_VERSION "3.1.0"
 
 /* Auto-completes when undefined to float. Override with -D for another type
  * (fixed point, double, ...) supporting the four basic arithmetic operations
@@ -262,6 +262,14 @@ elib_pid_err_t elib_pid_set_output_source(elib_pid_t *pid,
 elib_pid_err_t elib_pid_compute(elib_pid_t *pid,
                                 elib_pid_val_t measurement,
                                 elib_pid_val_t *output);
+
+/* PID-handle convenience wrappers for the generic node operations. They only
+ * cover PID-to-PID tree operations and internally pass &pid->node to
+ * elib_ctrl_*. Mixed PID/custom-node trees still use elib_ctrl_* directly. */
+elib_pid_err_t elib_pid_set_setpoint(elib_pid_t *pid, elib_pid_val_t sp);
+elib_pid_err_t elib_pid_attach(elib_pid_t *parent, elib_pid_t *child);
+elib_pid_err_t elib_pid_detach(elib_pid_t *pid);
+elib_pid_err_t elib_pid_splice_out(elib_pid_t *pid);
 
 #ifdef __cplusplus
 }

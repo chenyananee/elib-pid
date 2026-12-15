@@ -4,7 +4,7 @@
 
 树状结构的嵌入式 PID 控制库：单环 PID 是一棵只有一个节点的树，多级串级/并列内环通过父子链接组成森林。C99、零动态内存、无全局状态、值类型可配置（默认 float）。
 
-当前版本：**3.0.0**（`ELIB_PID_VERSION`）。
+当前版本：**3.1.0**（`ELIB_PID_VERSION`）。
 
 ## 特性
 
@@ -76,7 +76,7 @@ elib_pid_config_t cfg = {
 };
 
 elib_pid_init(&pid, &cfg);                        /* 一次性配置 */
-elib_ctrl_set_setpoint(&pid.node, 1000.0f);       /* root 的外部设定值 */
+elib_pid_set_setpoint(&pid, 1000.0f);       /* root 的外部设定值 */
 
 elib_pid_val_t out;
 elib_pid_compute(&pid, position_measurement(), &out);
@@ -97,7 +97,7 @@ elib_pid_config_t cfg = {
 };
 
 elib_pid_init(&speed, &cfg);
-elib_ctrl_set_setpoint(&speed.node, 1000.0f);
+elib_pid_set_setpoint(&speed, 1000.0f);
 elib_pid_compute(&speed, encoder_speed(), &pwm);
 ```
 
@@ -109,8 +109,8 @@ elib_pid_compute(&speed, encoder_speed(), &pwm);
 elib_pid_t speed, current;
 /* 初始化两个节点，各自填写自己的 dt / 限幅 / 增益 */
 
-elib_ctrl_attach(&speed.node, &current.node);
-elib_ctrl_set_setpoint(&speed.node, 1000.0f);
+elib_pid_attach(&speed, &current);
+elib_pid_set_setpoint(&speed, 1000.0f);
 
 /* 启动前让外环先算一拍，保证链路有有效输出 */
 elib_pid_val_t u_speed;
@@ -129,11 +129,11 @@ elib_pid_compute(&current, phase_current(), &pwm);
 ### 一个外环多个并列内环
 
 ```c
-elib_ctrl_attach(&speed.node, &current_a.node);
-elib_ctrl_attach(&speed.node, &current_b.node);
+elib_pid_attach(&speed, &current_a);
+elib_pid_attach(&speed, &current_b);
 ```
 
-父节点的输出会广播给所有子节点；每个子节点用自己的测量值和自己的 `dt`/周期。某个内环若要有自己独立的设定值（例如 FOC 的 d 轴），就不要挂到外环下，把它作为独立 root 并用 `elib_ctrl_set_setpoint()` 设值。
+父节点的输出会广播给所有子节点；每个子节点用自己的测量值和自己的 `dt`/周期。某个内环若要有自己独立的设定值（例如 FOC 的 d 轴），就不要挂到外环下，把它作为独立 root 并用 `elib_pid_set_setpoint()` 设值。
 
 ## 前馈替代输出（开环启动/手动）
 
@@ -148,7 +148,7 @@ elib_pid_val_t pwm;
 elib_pid_compute(&current, phase_current(), &pwm);
 
 /* 速度外环就绪后 */
-elib_ctrl_set_setpoint(&speed.node, 1000.0f);
+elib_pid_set_setpoint(&speed, 1000.0f);
 elib_pid_val_t u;
 elib_pid_compute(&speed, encoder_speed(), &u);
 
@@ -268,12 +268,18 @@ typedef struct {
 | `elib_pid_set_feedforward(pid, ff)` | 保存持久的替代输出值 |
 | `elib_pid_set_output_source(pid, source)` | 在 PID 与 FF 替代输出间切换 |
 | `elib_pid_compute(pid, measurement, output)` | 执行一步；PID 模式检查父输出，FF 模式不需要父输出 |
+| `elib_pid_set_setpoint(pid, sp)` | PID root 设定值；内部传 `&pid->node` 给通用 API |
+| `elib_pid_attach(parent, child)` | PID 之间的挂接；混合自定义节点时仍用 `elib_ctrl_attach` |
+| `elib_pid_detach(pid)` | PID 摘除父链接 |
+| `elib_pid_splice_out(pid)` | PID 版本的 `elib_ctrl_splice_out` |
+
+PID 节点之间的树操作用这些 PID 句柄包装，函数内部直接取 `&pid->node`；自定义节点或 PID/自定义混合拓扑仍用 `elib_ctrl_*` 并传节点指针。
 
 错误码：`ELIB_PID_OK`、`ELIB_PID_ERR_INVALID_PARAM`、`ELIB_PID_ERR_NOT_INITIALIZED`、`ELIB_PID_ERR_NOT_READY`、`ELIB_PID_ERR_NOT_ROOT`。
 
 ## 行为约定
 
-- **单环就是单节点树**：根节点没有 parent；用 `elib_ctrl_set_setpoint(&pid.node, sp)` 设外部设定值；
+- **单环就是单节点树**：根节点没有 parent；用 `elib_pid_set_setpoint(&pid, sp)` 设外部设定值；
 - **子节点设定值**：始终来自 `parent->last_output`，子节点自己的 `setpoint` 不用，设了会返回 `NOT_ROOT`；
 - **父子有效性**：`requires_parent == 1` 且 parent 无 `has_output` 时返回 `NOT_READY`，任何 compute 失败都会清掉该节点的 `has_output`；
 - **饱和标记**：`saturated` 表示最近一次输出被限幅的方向（-1 低限、0 未限幅、+1 高限）；库不会根据它自动冻结父节点，是否使用由应用/自定义节点决定；
@@ -311,7 +317,7 @@ gcc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude \
 v3 是破坏性版本：
 
 - v2 的 `elib_pid_pos_*` / `elib_pid_inc_*` API 和各自的 `ctx` 类型已合并为 `elib_pid_*` + `elib_pid_t`；模式在 `elib_pid_config_t.mode` 中指定；
-- `compute` 不再接收设定值参数：root 用 `elib_ctrl_set_setpoint(&pid.node, sp)`，子节点自动使用父节点输出；
+- `compute` 不再接收设定值参数：root 用 `elib_pid_set_setpoint(&pid, sp)`，子节点自动使用父节点输出；
 - v2 的 `elib_pid_pos_ctx_t` / `elib_pid_inc_ctx_t` 与旧头文件已移除；
 - 抗饱和位更名为 `ELIB_PID_AW_CLAMP` / `ELIB_PID_AW_CONDITION`；
 - 新增树节点基类 `elib_ctrl_node_t`、`elib_ctrl_*` API、`elib_pid_set_gains`、`elib_pid_set_feedforward`、`elib_pid_set_output_source`。

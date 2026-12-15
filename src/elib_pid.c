@@ -389,3 +389,35 @@ elib_pid_err_t elib_pid_compute(elib_pid_t *pid,
 
     return elib_ctrl_compute(&pid->node, measurement, output);
 }
+
+elib_pid_err_t elib_pid_set_setpoint(elib_pid_t *pid, elib_pid_val_t sp)
+{
+    if (pid == NULL) {
+        return ELIB_PID_ERR_INVALID_PARAM;
+    }
+    return elib_ctrl_set_setpoint(&pid->node, sp);
+}
+
+elib_pid_err_t elib_pid_attach(elib_pid_t *parent, elib_pid_t *child)
+{
+    if (parent == NULL || child == NULL) {
+        return ELIB_PID_ERR_INVALID_PARAM;
+    }
+    return elib_ctrl_attach(&parent->node, &child->node);
+}
+
+elib_pid_err_t elib_pid_detach(elib_pid_t *pid)
+{
+    if (pid == NULL) {
+        return ELIB_PID_ERR_INVALID_PARAM;
+    }
+    return elib_ctrl_detach(&pid->node);
+}
+
+elib_pid_err_t elib_pid_splice_out(elib_pid_t *pid)
+{
+    if (pid == NULL) {
+        return ELIB_PID_ERR_INVALID_PARAM;
+    }
+    return elib_ctrl_splice_out(&pid->node);
+}
