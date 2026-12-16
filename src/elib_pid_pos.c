@@ -25,7 +25,6 @@ static void position_reset(elib_pid_t *pid)
     pid->prev2_error = (elib_pid_val_t)0;
     pid->prev_measurement = (elib_pid_val_t)0;
     pid->prev2_measurement = (elib_pid_val_t)0;
-    pid->prev_output = (elib_pid_val_t)0;
     pid->first_step = 1u;
 }
 

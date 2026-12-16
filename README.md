@@ -4,7 +4,7 @@
 
 面向嵌入式控制的树状结构 PID 库。v4 起以 **PID 对象** 为唯一用户句柄：位置式/增量式只作为内部算法层，由 `cfg.mode` 选择；用户通过三个钩子接管预处理、算法替换和输出后处理。C99、零动态内存、无全局状态、值类型可配置（默认 `float`）。
 
-当前版本：**4.1.0**（`ELIB_PID_VERSION`）。
+当前版本：**5.0.0**（`ELIB_PID_VERSION`）。
 
 ## 特性
 
@@ -19,6 +19,7 @@
 - **开环值**：显式选择输出源后，用用户设定的开环值替代整个算法块；默认仍为闭环
 - **无输出饱和追踪**：库不记录、不传递输出饱和状态；输出限幅后由 `output` 钩子自行判断（位置式积分抗饱和 `anti_windup` 配置仍保留）
 - **简单生命周期**：`init` 全量重建，`reset` 只清运行状态；改 mode 必须重新 `init`
+- **统一最终输出字段**：`prev_output` 是对象最终输出，也是增量式的上一拍基准；每次成功计算（开环、overwrite、位置式、增量式，含 `output` 钩子修改）后写入，输出源切换时保留
 - **单独清积分**：`elib_pid_clear_integral` 只清积分累加器，保留目标、输出、配置、树和钩子，适用于当前转速下切换目标而不做整机 reset
 - **静态分配**：对象和用户状态都由调用者提供；无 malloc、无全局变量
 
@@ -29,7 +30,7 @@
 `elib_pid_t` 负责：
 
 - 父子关系和 children 链表
-- 目标、`last_output`、`has_output`
+- 目标、`prev_output`（最终输出，也是增量式上一次输出基准）、`has_output`
 - 输出源（PID / 开环）和开环值
 - 输出源切换、父关系变化时的输出有效性处理
 - 三个用户钩子的保存与调用
@@ -144,7 +145,7 @@ elib_pid_err_t elib_pid_set_hooks(elib_pid_t *pid,
 - `init` 清空钩子；`reset` **不清**钩子；
 - 钩子可以通过对象字段或对象接口修改状态；库不校验这些修改；
 - 钩子返回非 `ELIB_PID_OK` 会中止当前 `compute`，清除 `has_output`，不执行后续步骤；
-- `setpoint` 是调用时的候选有效设定值：有 parent 时取 `parent->last_output`，否则取自身目标；它不代表父输出有效；
+- `setpoint` 是调用时的候选有效设定值：有 parent 时取 `parent->prev_output`，否则取自身目标；它不代表父输出有效；
 - `pre` 可以修改目标、增益、源、钩子、父关系等；本次计算按 `pre` 之后的状态执行；
 - 钩子不能递归调用同一对象的 `compute`；库不提供线程安全保证。
 
@@ -160,7 +161,7 @@ static elib_pid_err_t outer_pre(elib_pid_t *pid,
     (void)setpoint;
     (void)measurement;
 
-    if (inner != NULL && inner->last_output >= inner->cfg.out_max) {
+    if (inner != NULL && inner->prev_output >= inner->cfg.out_max) {
         /* 用户侧逻辑：例如暂时调整前级行为 */
         pid->cfg.kp = 0.5f;
     }
@@ -209,7 +210,7 @@ elib_pid_set_hooks(&speed, &hooks);
    - **PID 源且没有 overwrite**：调用内置位置式/增量式算法；内置算法会检查父输出是否有效，无效返回 `ELIB_PID_ERR_NOT_READY`。
 4. 对所有成功分支的候选值统一按当前 `cfg.out_min/out_max` 限幅。
 5. 调用 `output`（若设置）：它看到限幅后的值；可修改；返回错误则中止。
-6. 成功时写入最终 `last_output`、置 `has_output = 1`；失败时清除 `has_output`，不调用后续钩子。
+6. 成功时写入最终 `prev_output`、置 `has_output = 1`；失败时清除 `has_output`，不调用后续钩子。
 
 要点：
 
@@ -231,14 +232,14 @@ elib_pid_err_t elib_pid_init(elib_pid_t *pid,
 ```
 
 - `parent == NULL` 创建 root；否则初始化后自动作为 parent 的最后一个 child；
-- 成功时清除对象全部内容：配置、算法缓存、目标、`last_output`、`has_output`、输出源、开环值、钩子；
+- 成功时清除对象全部内容：配置、算法缓存、目标、`prev_output`、`has_output`、输出源、开环值、钩子；
 - 旧 parent 链接移除；旧 children 变成独立 root，并清除它们的 `has_output`；
 - 任何参数/配置/父对象校验失败都在修改前返回：旧对象、旧树、旧钩子完全不变；
 - mode 切换只能通过重新 `init`；不推荐在运行时频繁调用 `init`，复位状态请使用 `reset`。
 
 ### `reset`
 
-- 清除：PID 过程数据（积分、历史、首步等）、目标、`last_output`、`has_output`、输出源恢复为 PID、开环值归零；
+- 清除：PID 过程数据（积分、历史、首步等）、目标、`prev_output`、`has_output`、输出源恢复为 PID、开环值归零；
 - 保留：配置/mode、父子关系、钩子；
 - 不修改树关系，不调用钩子。
 
@@ -257,6 +258,7 @@ elib_pid_err_t elib_pid_init(elib_pid_t *pid,
 - `elib_pid_set_open_loop_value` 只保存值，不切换源；
 - 只有显式 `elib_pid_set_output_source(pid, ELIB_PID_OUTPUT_OPEN_LOOP)` 后才使用开环值；
 - 开环模式下跳过算法块和父输出检查，但 `pre`/`output` 仍执行，开环值仍受限幅；
+- 成功计算后，开环最终结果（含限幅和 `output` 钩子修改）写入 `prev_output`；切回 PID 时 `prev_output` 保留，增量式直接以它为叠加基准；
 - `reset` 会把输出源恢复为 PID，并把开环值清零。
 
 ## 复合用例：电机双环、开环起转与模糊调参
@@ -441,12 +443,15 @@ elib_pid_clear_integral(&speed_pid);
 elib_pid_set_target(&speed_pid, new_rpm);
 ```
 
-`set_target` 本身不会清除积分。`clear_integral` 只清除 `integral`，保留目标、`last_output`、`has_output`、配置、父子关系、钩子、输出源和开环值；导数历史、`prev_output` 等过程缓存不会被清除，需要全部复位时仍使用 `reset`。增量式没有积分累加器，此调用为无操作。
+`set_target` 本身不会清除积分。`clear_integral` 只清除 `integral`，保留目标、`prev_output`、`has_output`、配置、父子关系、钩子、输出源和开环值；导数历史、`prev_error` / `prev_measurement` 等过程缓存不会被清除，需要全部复位时仍使用 `reset`。增量式没有积分累加器，此调用为无操作。
 
 ## 行为约定
 
-- 输出源变化、父关系实际变化、`init`、`reset` 会清除 `has_output`；
-- 设置目标、开环值、增益、配置、钩子不改变 `has_output`；
+- 输出源变化、父关系实际变化、`init`、`reset` 会清除 `has_output`；前两者保留 `prev_output`，`init`/`reset` 会清零 `prev_output`；
+- 每次成功 `compute` 都把最终输出（含 `output` 钩子修改）写入 `prev_output`；失败会清除 `has_output`，但保留上一次成功的 `prev_output`；
+- 增量式以 `prev_output` 作为上一拍输出基准，不再另存一份“上次输出”缓存；
+- `prev_output` 是公开字段；`pre` 中可直接改写它作为本次增量基准，成功计算后会被最终输出覆盖；`output` 钩子内要修改最终值应改 `*output`，不要改 `prev_output`；
+- 设置目标、开环值、增益、配置、钩子不改变 `has_output` 和 `prev_output`；
 - `set_target` 不清除历史积分；目标切换时使用 `clear_integral` 单独清除，避免旧积分影响新目标；
 - 已通过初始化和参数检查的 `compute` 失败（钩子、算法、父有效性）会清除 `has_output`；成功路径设置 `has_output = 1`；参数错误或未初始化错误不修改对象状态；
 - 父输出有效性只在内置算法路径判断；overwrite 和 open-loop 不受库的统一父检查；
@@ -477,19 +482,20 @@ gcc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude -Isrc \
 
 期望输出：`ALL PASSED (n checks)`。
 
-测试覆盖：对象初始化/重建、失败原子性、reset、动态父节点、循环拒绝、开环源、位置/增量算法回归、钩子设置与清除、pre/overwrite/output 顺序与错误、父有效性差异、输出限幅和 no-reclamp、钩子完整句柄。
+测试覆盖：对象初始化/重建、失败原子性、reset、动态父节点、循环拒绝、开环源、位置/增量算法回归、钩子设置与清除、pre/overwrite/output 顺序与错误、父有效性差异、输出限幅和 no-reclamp、钩子完整句柄、`prev_output` 统一最终输出、开环→增量闭环基准和输出钩子回写。
 
-## 从 v3 迁移
+## 从旧版本迁移
 
-v4 是破坏性版本：
+v4/v5 的破坏性变化：
 
+- v5 删除 `last_output`；`prev_output` 成为对象唯一最终输出字段，每次成功计算（包括开环、overwrite、`output` 钩子修改）后写入，并作为增量式上一拍基准；开环切闭环不再需要手动同步基准；
 - 所有公开 PID 接口直接接收 `elib_pid_t *`；公开的通用节点 API `elib_ctrl_node_t` / `elib_ctrl_*` 已移除；
 - `elib_pid_init` 增加第三个 `parent` 参数；
 - `elib_pid_set_setpoint` 改为 `elib_pid_set_target`；
 - `elib_pid_set_feedforward` / feedforward 命名改为 `elib_pid_set_open_loop_value` / `ELIB_PID_OUTPUT_OPEN_LOOP`；
 - 删除 `elib_pid_attach`、`elib_pid_splice_out` 和 `saturated` 字段/饱和传播；
 - 新增 `elib_pid_set_parent`、`elib_pid_detach`、`elib_pid_set_hooks` 及钩子类型；
-- `reset` 现在也清除目标、`last_output`、输出源和开环值，保留配置、树与钩子；
+- `reset` 现在也清除目标、`prev_output`、输出源和开环值，保留配置、树与钩子；
 - `init` 成功会清空对象全部内容并清除钩子，旧 children 变 root；失败不改任何旧状态；
 - 首次使用对象请用 `ELIB_PID_INITIALIZER` 零初始化，或使用已初始化对象。
 

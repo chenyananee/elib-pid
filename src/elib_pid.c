@@ -23,7 +23,7 @@ static int pid_is_initialized(const elib_pid_t *pid)
 static elib_pid_val_t effective_setpoint(const elib_pid_t *pid)
 {
     if (pid->parent != NULL) {
-        return pid->parent->last_output;
+        return pid->parent->prev_output;
     }
     return pid->setpoint;
 }
@@ -95,7 +95,7 @@ elib_pid_err_t elib_pid_reset(elib_pid_t *pid)
 
     pid->ops->reset(pid);
     pid->setpoint = (elib_pid_val_t)0;
-    pid->last_output = (elib_pid_val_t)0;
+    pid->prev_output = (elib_pid_val_t)0;
     pid->has_output = 0u;
     pid->source = ELIB_PID_OUTPUT_PID;
     pid->open_loop_value = (elib_pid_val_t)0;
@@ -339,7 +339,7 @@ elib_pid_err_t elib_pid_compute(elib_pid_t *pid,
         }
     }
 
-    pid->last_output = result;
+    pid->prev_output = result;
     pid->has_output = 1u;
     *output = result;
     return ELIB_PID_OK;

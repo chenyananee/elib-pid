@@ -250,18 +250,17 @@ static void test_init_state(void)
     CHECK(pid.next_sibling == NULL);
     CHECK_EQ(pid.source, ELIB_PID_OUTPUT_PID);
     CHECK_NEAR(pid.setpoint, 0);
-    CHECK_NEAR(pid.last_output, 0);
+    CHECK_NEAR(pid.prev_output, 0);
     CHECK_EQ(pid.has_output, 0);
     CHECK_NEAR(pid.open_loop_value, 0);
     CHECK_EQ(pid.first_step, 1);
     CHECK_NEAR(pid.integral, 0);
-    CHECK_NEAR(pid.prev_output, 0);
     CHECK(pid.hooks.pre == NULL);
     CHECK(pid.hooks.overwrite == NULL);
     CHECK(pid.hooks.output == NULL);
     CHECK_NEAR(pid.cfg.kp, 3);
     CHECK_EQ(pid.cfg.mode, ELIB_PID_MODE_POSITION);
-    CHECK_EQ(strcmp(ELIB_PID_VERSION, "4.1.0"), 0);
+    CHECK_EQ(strcmp(ELIB_PID_VERSION, "5.0.0"), 0);
 
     CHECK_EQ(elib_pid_init(&pid, &pid.cfg, NULL), ELIB_PID_OK);
     CHECK_NEAR(pid.cfg.kp, 3);
@@ -435,7 +434,7 @@ static void test_init_reinit_tree_cleanup(void)
     CHECK_EQ(b.cfg.mode, ELIB_PID_MODE_INCREMENTAL);
     CHECK_EQ(b.first_step, 1);
     CHECK_NEAR(b.setpoint, 0);
-    CHECK_NEAR(b.last_output, 0);
+    CHECK_NEAR(b.prev_output, 0);
     CHECK(b.hooks.pre == NULL);
     CHECK(b.hooks.overwrite == NULL);
     CHECK(b.hooks.output == NULL);
@@ -472,7 +471,7 @@ static void test_init_failure_atomic(void)
     CHECK(c.parent == &b);
     CHECK(a.first_child == &b);
     CHECK_EQ(b.has_output, 1);
-    CHECK_NEAR(b.last_output, 10);
+    CHECK_NEAR(b.prev_output, 10);
     CHECK_NEAR(b.open_loop_value, 7);
     CHECK_EQ(b.source, ELIB_PID_OUTPUT_PID);
     CHECK(pid_hooks_present(&b));
@@ -484,7 +483,7 @@ static void test_init_failure_atomic(void)
     CHECK(b.first_child == &c);
     CHECK(c.parent == &b);
     CHECK_EQ(b.has_output, 1);
-    CHECK_NEAR(b.last_output, 10);
+    CHECK_NEAR(b.prev_output, 10);
     CHECK_NEAR(b.open_loop_value, 7);
     CHECK(pid_hooks_present(&b));
 
@@ -538,7 +537,7 @@ static void test_parent_runtime(void)
     CHECK_EQ(elib_pid_compute(&a, (elib_pid_val_t)0, &out), ELIB_PID_OK);
     CHECK_EQ(elib_pid_compute(&b, (elib_pid_val_t)0, &out), ELIB_PID_OK);
     CHECK_NEAR(b.integral, 10);
-    CHECK_NEAR(b.last_output, 10);
+    CHECK_NEAR(b.prev_output, 10);
     CHECK_EQ(b.has_output, 1);
     CHECK_EQ(elib_pid_set_target(&d, (elib_pid_val_t)0), ELIB_PID_OK);
     CHECK_EQ(elib_pid_compute(&d, (elib_pid_val_t)0, &out), ELIB_PID_OK);
@@ -549,7 +548,7 @@ static void test_parent_runtime(void)
     CHECK(a.first_child == NULL);
     CHECK(c.parent == &b);
     CHECK_EQ(b.has_output, 0);
-    CHECK_NEAR(b.last_output, 10);
+    CHECK_NEAR(b.prev_output, 10);
     CHECK_NEAR(b.integral, 10);
     CHECK_NEAR(b.cfg.ki, 1);
 
@@ -683,12 +682,11 @@ static void test_reset_semantics(void)
 
     CHECK_EQ(elib_pid_reset(&a), ELIB_PID_OK);
     CHECK_EQ(a.has_output, 0);
-    CHECK_NEAR(a.last_output, 0);
+    CHECK_NEAR(a.prev_output, 0);
     CHECK_NEAR(a.setpoint, 0);
     CHECK_NEAR(a.integral, 0);
     CHECK_NEAR(a.prev_error, 0);
     CHECK_NEAR(a.prev_measurement, 0);
-    CHECK_NEAR(a.prev_output, 0);
     CHECK_EQ(a.first_step, 1);
     CHECK_EQ(a.source, ELIB_PID_OUTPUT_PID);
     CHECK_NEAR(a.open_loop_value, 0);
@@ -699,10 +697,10 @@ static void test_reset_semantics(void)
     CHECK_EQ(a.initialized, 1);
 
     CHECK_EQ(b.has_output, 1);
-    CHECK_NEAR(b.last_output, 10);
+    CHECK_NEAR(b.prev_output, 10);
     CHECK_EQ(elib_pid_reset(&b), ELIB_PID_OK);
     CHECK_EQ(b.has_output, 0);
-    CHECK_NEAR(b.last_output, 0);
+    CHECK_NEAR(b.prev_output, 0);
     CHECK_NEAR(b.setpoint, 0);
     CHECK(b.parent == &a);
     CHECK(b.first_child == &c);
@@ -777,7 +775,7 @@ static void test_set_config(void)
     CHECK_NEAR(pid.cfg.kp, 2);
     CHECK_EQ(pid.source, ELIB_PID_OUTPUT_OPEN_LOOP);
     CHECK_NEAR(pid.open_loop_value, 5);
-    CHECK_NEAR(pid.last_output, 5);
+    CHECK_NEAR(pid.prev_output, 5);
     CHECK_EQ(pid.has_output, 1);
     CHECK_NEAR(pid.setpoint, 10);
     CHECK(pid_hooks_present(&pid));
@@ -836,7 +834,7 @@ static void test_clear_integral(void)
     CHECK_EQ(elib_pid_set_target(&pid, (elib_pid_val_t)10), ELIB_PID_OK);
     CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
     CHECK_NEAR(pid.integral, 10);
-    CHECK_NEAR(pid.last_output, 10);
+    CHECK_NEAR(pid.prev_output, 10);
     CHECK_EQ(pid.has_output, 1);
 
     CHECK_EQ(elib_pid_set_open_loop_value(&pid, (elib_pid_val_t)5),
@@ -851,7 +849,7 @@ static void test_clear_integral(void)
     CHECK_EQ(elib_pid_clear_integral(&pid), ELIB_PID_OK);
     CHECK_NEAR(pid.integral, 0);
     CHECK_NEAR(pid.setpoint, 5);
-    CHECK_NEAR(pid.last_output, 10);
+    CHECK_NEAR(pid.prev_output, 10);
     CHECK_EQ(pid.has_output, 1);
     CHECK_EQ(pid.source, ELIB_PID_OUTPUT_PID);
     CHECK_NEAR(pid.open_loop_value, 5);
@@ -1042,6 +1040,7 @@ static void test_pre_switches_open_loop(void)
     CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
     CHECK_NEAR(out, 4);
     CHECK_EQ(pid.source, ELIB_PID_OUTPUT_OPEN_LOOP);
+    CHECK_NEAR(pid.prev_output, 4);
     CHECK_EQ(g_pre_calls, 1);
     CHECK_EQ(g_over_calls, 0);
     CHECK_EQ(pid.first_step, 1);
@@ -1092,6 +1091,7 @@ static void test_overwrite_replaces_algorithm(void)
     CHECK_NEAR(g_out_seen, 7);
     CHECK_EQ(pid.first_step, 1);
     CHECK_EQ(pid.has_output, 1);
+    CHECK_NEAR(pid.prev_output, 7);
 }
 
 static void test_overwrite_clamped(void)
@@ -1112,6 +1112,7 @@ static void test_overwrite_clamped(void)
     CHECK_NEAR(out, 5);
     CHECK_NEAR(g_out_seen, 5);
     CHECK_EQ(pid.has_output, 1);
+    CHECK_NEAR(pid.prev_output, 5);
 }
 
 static void test_overwrite_bypasses_parent_check(void)
@@ -1132,6 +1133,7 @@ static void test_overwrite_bypasses_parent_check(void)
     CHECK_EQ(g_over_calls, 1);
     CHECK_EQ(outer.has_output, 0);
     CHECK_EQ(inner.has_output, 1);
+    CHECK_NEAR(inner.prev_output, 3);
 }
 
 static void test_overwrite_error(void)
@@ -1151,6 +1153,7 @@ static void test_overwrite_error(void)
     CHECK_EQ(g_over_calls, 1);
     CHECK_EQ(g_out_calls, 0);
     CHECK_EQ(pid.has_output, 0);
+    CHECK_NEAR(pid.prev_output, 0);
 }
 
 static void test_builtin_parent_not_ready_pre(void)
@@ -1200,7 +1203,7 @@ static void test_output_hook_no_reclamp(void)
     CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
     CHECK_NEAR(g_out_seen, 5);
     CHECK_NEAR(out, 9);
-    CHECK_NEAR(pid.last_output, 9);
+    CHECK_NEAR(pid.prev_output, 9);
     CHECK_EQ(pid.has_output, 1);
 }
 
@@ -1222,6 +1225,7 @@ static void test_output_hook_error(void)
              ELIB_PID_ERR_INVALID_PARAM);
     CHECK_EQ(g_out_calls, 2);
     CHECK_EQ(pid.has_output, 0);
+    CHECK_NEAR(pid.prev_output, 10);
 }
 
 static void test_open_loop_masks_algorithm(void)
@@ -1249,6 +1253,7 @@ static void test_open_loop_masks_algorithm(void)
     CHECK_NEAR(g_out_seen, 4);
     CHECK_EQ(outer.has_output, 0);
     CHECK_EQ(inner.has_output, 1);
+    CHECK_NEAR(inner.prev_output, 4);
     CHECK_EQ(inner.first_step, 1);
 }
 
@@ -1273,6 +1278,7 @@ static void test_open_loop_clamp_output(void)
     CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
     CHECK_NEAR(g_out_seen, 5);
     CHECK_NEAR(out, 7);
+    CHECK_NEAR(pid.prev_output, 7);
     CHECK_EQ(pid.has_output, 1);
 }
 
@@ -1291,6 +1297,7 @@ static void test_pos_p_only(void)
     CHECK_NEAR(out, 20);
     CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)2, &out), ELIB_PID_OK);
     CHECK_NEAR(out, 16);
+    CHECK_NEAR(pid.prev_output, 16);
 }
 
 static void test_pos_integral(void)
@@ -1604,6 +1611,83 @@ static void test_inc_reset(void)
     CHECK_NEAR(out, 10);
 }
 
+static void test_inc_open_loop_handover(void)
+{
+    elib_pid_t pid = ELIB_PID_INITIALIZER;
+    elib_pid_config_t cfg = incremental_config();
+    elib_pid_val_t out;
+
+    hooks_reset();
+    CHECK_EQ(elib_pid_init(&pid, &cfg, NULL), ELIB_PID_OK);
+    CHECK_NEAR(pid.prev_output, 0);
+
+    CHECK_EQ(elib_pid_set_open_loop_value(&pid, (elib_pid_val_t)6),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_set_output_source(&pid, ELIB_PID_OUTPUT_OPEN_LOOP),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 6);
+    CHECK_NEAR(pid.prev_output, 6);
+    CHECK_EQ(pid.has_output, 1);
+
+    CHECK_EQ(elib_pid_set_output_source(&pid, ELIB_PID_OUTPUT_PID),
+             ELIB_PID_OK);
+    CHECK_EQ(pid.has_output, 0);
+    CHECK_NEAR(pid.prev_output, 6);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 6);
+    CHECK_NEAR(pid.prev_output, 6);
+    CHECK_EQ(pid.has_output, 1);
+
+    CHECK_EQ(elib_pid_set_target(&pid, (elib_pid_val_t)10), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 16);
+    CHECK_NEAR(pid.prev_output, 16);
+
+    install_hooks(&pid, 0, 0, 1);
+    g_out_modify = 1;
+    g_out_value = (elib_pid_val_t)9;
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(g_out_seen, 16);
+    CHECK_NEAR(out, 9);
+    CHECK_NEAR(pid.prev_output, 9);
+
+    g_out_rc = ELIB_PID_ERR_INVALID_PARAM;
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out),
+             ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_NEAR(pid.prev_output, 9);
+    CHECK_EQ(pid.has_output, 0);
+    g_out_rc = ELIB_PID_OK;
+
+    CHECK_EQ(elib_pid_set_hooks(&pid, NULL), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 9);
+    CHECK_NEAR(pid.prev_output, 9);
+
+    CHECK_EQ(elib_pid_set_open_loop_value(&pid, (elib_pid_val_t)4),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_set_output_source(&pid, ELIB_PID_OUTPUT_OPEN_LOOP),
+             ELIB_PID_OK);
+    CHECK_EQ(pid.has_output, 0);
+    CHECK_NEAR(pid.prev_output, 9);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 4);
+    CHECK_NEAR(pid.prev_output, 4);
+
+    CHECK_EQ(elib_pid_set_output_source(&pid, ELIB_PID_OUTPUT_PID),
+             ELIB_PID_OK);
+    CHECK_EQ(pid.has_output, 0);
+    CHECK_NEAR(pid.prev_output, 4);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 4);
+    CHECK_NEAR(pid.prev_output, 4);
+
+    pid.prev_output = (elib_pid_val_t)8;
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(out, 8);
+    CHECK_NEAR(pid.prev_output, 8);
+}
+
 int main(void)
 {
     (void)setvbuf(stdout, NULL, _IONBF, 0);
@@ -1658,6 +1742,7 @@ int main(void)
     RUN_TEST(test_inc_output_clamp);
     RUN_TEST(test_inc_derivative);
     RUN_TEST(test_inc_reset);
+    RUN_TEST(test_inc_open_loop_handover);
 
     if (g_failures == 0) {
         printf("ALL PASSED (%d checks)\n", g_checks);

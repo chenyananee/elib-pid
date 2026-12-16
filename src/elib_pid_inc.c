@@ -26,7 +26,6 @@ static void incremental_reset(elib_pid_t *pid)
     pid->prev2_error = (elib_pid_val_t)0;
     pid->prev_measurement = (elib_pid_val_t)0;
     pid->prev2_measurement = (elib_pid_val_t)0;
-    pid->prev_output = (elib_pid_val_t)0;
     pid->first_step = 1u;
 }
 
@@ -69,7 +68,6 @@ static elib_pid_err_t incremental_step(elib_pid_t *pid,
 
     pid->prev2_error = pid->prev_error;
     pid->prev_error = error;
-    pid->prev_output = result;
     pid->prev2_measurement = pid->prev_measurement;
     pid->prev_measurement = measurement;
     pid->first_step = 0u;

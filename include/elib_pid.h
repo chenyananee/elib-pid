@@ -32,7 +32,7 @@
 extern "C" {
 #endif
 
-#define ELIB_PID_VERSION "4.1.0"
+#define ELIB_PID_VERSION "5.0.0"
 #define ELIB_PID_INITIALIZER {0}
 
 #ifndef ELIB_PID_VAL_T
@@ -142,8 +142,9 @@ typedef struct {
 } elib_pid_hooks_t;
 
 /* One PID object. Fields are public so hooks can inspect/modify them; the
- * library maintains the tree links, output validity, source and cache fields.
- * magic/initialized are implementation guards. There is no userdata field. */
+ * library maintains the tree links, output validity, final output, source and
+ * cache fields. magic/initialized are implementation guards. There is no
+ * userdata field. */
 struct elib_pid {
     uint32_t magic;             /* implementation guard */
     uint8_t  initialized;
@@ -152,7 +153,7 @@ struct elib_pid {
 
     elib_pid_output_source_t source;
     elib_pid_val_t setpoint;    /* external target, used when root */
-    elib_pid_val_t last_output;
+    elib_pid_val_t prev_output; /* last successful final output; incremental base */
     elib_pid_val_t open_loop_value;
 
     elib_pid_t *parent;
@@ -169,7 +170,6 @@ struct elib_pid {
     elib_pid_val_t prev2_error;
     elib_pid_val_t prev_measurement;
     elib_pid_val_t prev2_measurement;
-    elib_pid_val_t prev_output;
 };
 
 /* Initialize an object. parent == NULL creates a root; otherwise the object is
@@ -187,7 +187,7 @@ elib_pid_err_t elib_pid_init(elib_pid_t *pid,
  * init(). */
 void elib_pid_deinit(elib_pid_t *pid);
 
-/* Clear PID process data, target, last_output, has_output, restore the PID
+/* Clear PID process data, target, prev_output, has_output, restore the PID
  * output source and zero the open-loop value. Configuration, mode, parent,
  * children and hooks are preserved. Algorithm cache fields are cleared. */
 elib_pid_err_t elib_pid_reset(elib_pid_t *pid);
@@ -204,7 +204,7 @@ elib_pid_err_t elib_pid_set_gains(elib_pid_t *pid,
                                   elib_pid_val_t kd);
 
 /* Clear accumulated integral without resetting the object. Keeps target,
- * last_output, has_output, config, tree links, hooks, source and open-loop
+ * prev_output, has_output, config, tree links, hooks, source and open-loop
  * value untouched. Other history (derivative/incremental cache) is not
  * cleared; use reset() for a full process-state reset. Incremental mode has
  * no integral accumulator, so this is a no-op there. */
@@ -213,8 +213,8 @@ elib_pid_err_t elib_pid_clear_integral(elib_pid_t *pid);
 /* Set the root target. A node with a parent returns NOT_ROOT. */
 elib_pid_err_t elib_pid_set_target(elib_pid_t *pid, elib_pid_val_t target);
 
-/* Select the output source. Changing the source clears has_output; setting the
- * source to the same value is a no-op. */
+/* Select the output source. Changing the source clears has_output but keeps
+ * prev_output; setting the source to the same value is a no-op. */
 elib_pid_err_t elib_pid_set_output_source(elib_pid_t *pid,
                                           elib_pid_output_source_t source);
 
@@ -225,7 +225,7 @@ elib_pid_err_t elib_pid_set_open_loop_value(elib_pid_t *pid,
 /* Change the parent at runtime. parent == NULL makes the object a root.
  * Children move with the object. The object is moved from any old parent; the
  * actual parent change clears has_output. Rejects self/descendant parents.
- * Config, target, algorithm cache and hooks are preserved. */
+ * Config, target, prev_output, algorithm cache and hooks are preserved. */
 elib_pid_err_t elib_pid_set_parent(elib_pid_t *pid, elib_pid_t *parent);
 
 /* Remove the object from its parent (make it a root). Children move with it.
@@ -249,7 +249,9 @@ elib_pid_err_t elib_pid_set_hooks(elib_pid_t *pid,
  *   4. clamp the successful result to cfg.out_min/out_max;
  *   5. output hook (if set) sees the clamped result and may modify it; no
  *      further clamping is done;
- *   6. store final output and mark has_output.
+ *   6. store the final output in prev_output (the incremental base) and mark
+ *      has_output. This applies equally to open-loop, overwrite and built-in
+ *      results and to output-hook modifications.
  * Any non-OK hook/algorithm result clears has_output and stops subsequent steps.
  */
 elib_pid_err_t elib_pid_compute(elib_pid_t *pid,
