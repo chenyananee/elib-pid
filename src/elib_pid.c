@@ -137,6 +137,19 @@ elib_pid_err_t elib_pid_set_gains(elib_pid_t *pid,
     return ELIB_PID_OK;
 }
 
+elib_pid_err_t elib_pid_clear_integral(elib_pid_t *pid)
+{
+    if (pid == NULL) {
+        return ELIB_PID_ERR_INVALID_PARAM;
+    }
+    if (!pid_is_initialized(pid)) {
+        return ELIB_PID_ERR_NOT_INITIALIZED;
+    }
+
+    pid->integral = (elib_pid_val_t)0;
+    return ELIB_PID_OK;
+}
+
 elib_pid_err_t elib_pid_set_target(elib_pid_t *pid, elib_pid_val_t target)
 {
     if (pid == NULL) {

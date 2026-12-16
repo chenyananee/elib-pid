@@ -32,7 +32,7 @@
 extern "C" {
 #endif
 
-#define ELIB_PID_VERSION "4.0.0"
+#define ELIB_PID_VERSION "4.1.0"
 #define ELIB_PID_INITIALIZER {0}
 
 #ifndef ELIB_PID_VAL_T
@@ -202,6 +202,13 @@ elib_pid_err_t elib_pid_set_gains(elib_pid_t *pid,
                                   elib_pid_val_t kp,
                                   elib_pid_val_t ki,
                                   elib_pid_val_t kd);
+
+/* Clear accumulated integral without resetting the object. Keeps target,
+ * last_output, has_output, config, tree links, hooks, source and open-loop
+ * value untouched. Other history (derivative/incremental cache) is not
+ * cleared; use reset() for a full process-state reset. Incremental mode has
+ * no integral accumulator, so this is a no-op there. */
+elib_pid_err_t elib_pid_clear_integral(elib_pid_t *pid);
 
 /* Set the root target. A node with a parent returns NOT_ROOT. */
 elib_pid_err_t elib_pid_set_target(elib_pid_t *pid, elib_pid_val_t target);

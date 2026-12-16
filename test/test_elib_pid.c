@@ -261,7 +261,7 @@ static void test_init_state(void)
     CHECK(pid.hooks.output == NULL);
     CHECK_NEAR(pid.cfg.kp, 3);
     CHECK_EQ(pid.cfg.mode, ELIB_PID_MODE_POSITION);
-    CHECK_EQ(strcmp(ELIB_PID_VERSION, "4.0.0"), 0);
+    CHECK_EQ(strcmp(ELIB_PID_VERSION, "4.1.0"), 0);
 
     CHECK_EQ(elib_pid_init(&pid, &pid.cfg, NULL), ELIB_PID_OK);
     CHECK_NEAR(pid.cfg.kp, 3);
@@ -817,6 +817,57 @@ static void test_set_gains(void)
     CHECK_NEAR(out, 20);
     CHECK_EQ(elib_pid_set_gains(NULL, 1, 1, 1),
              ELIB_PID_ERR_INVALID_PARAM);
+}
+
+static void test_clear_integral(void)
+{
+    elib_pid_t pid = ELIB_PID_INITIALIZER;
+    elib_pid_t child = ELIB_PID_INITIALIZER;
+    elib_pid_t inc = ELIB_PID_INITIALIZER;
+    elib_pid_t uninit = ELIB_PID_INITIALIZER;
+    elib_pid_config_t cfg = position_config();
+    elib_pid_config_t icfg = incremental_config();
+    elib_pid_val_t out;
+
+    cfg.kp = (elib_pid_val_t)0;
+    cfg.ki = (elib_pid_val_t)1;
+    CHECK_EQ(elib_pid_init(&pid, &cfg, NULL), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_init(&child, &cfg, &pid), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_set_target(&pid, (elib_pid_val_t)10), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&pid, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(pid.integral, 10);
+    CHECK_NEAR(pid.last_output, 10);
+    CHECK_EQ(pid.has_output, 1);
+
+    CHECK_EQ(elib_pid_set_open_loop_value(&pid, (elib_pid_val_t)5),
+             ELIB_PID_OK);
+    CHECK_EQ(elib_pid_set_target(&pid, (elib_pid_val_t)5), ELIB_PID_OK);
+    CHECK_NEAR(pid.integral, 10);
+
+    install_hooks(&pid, 1, 1, 1);
+    CHECK_EQ(elib_pid_clear_integral(NULL), ELIB_PID_ERR_INVALID_PARAM);
+    CHECK_EQ(elib_pid_clear_integral(&uninit),
+             ELIB_PID_ERR_NOT_INITIALIZED);
+    CHECK_EQ(elib_pid_clear_integral(&pid), ELIB_PID_OK);
+    CHECK_NEAR(pid.integral, 0);
+    CHECK_NEAR(pid.setpoint, 5);
+    CHECK_NEAR(pid.last_output, 10);
+    CHECK_EQ(pid.has_output, 1);
+    CHECK_EQ(pid.source, ELIB_PID_OUTPUT_PID);
+    CHECK_NEAR(pid.open_loop_value, 5);
+    CHECK_NEAR(pid.cfg.ki, 1);
+    CHECK(pid_hooks_present(&pid));
+    CHECK(pid.first_child == &child);
+    CHECK(child.parent == &pid);
+    CHECK_EQ(pid.initialized, 1);
+
+    CHECK_EQ(elib_pid_init(&inc, &icfg, NULL), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_set_target(&inc, (elib_pid_val_t)10), ELIB_PID_OK);
+    CHECK_EQ(elib_pid_compute(&inc, (elib_pid_val_t)0, &out), ELIB_PID_OK);
+    CHECK_NEAR(inc.prev_output, 10);
+    CHECK_EQ(elib_pid_clear_integral(&inc), ELIB_PID_OK);
+    CHECK_NEAR(inc.prev_output, 10);
+    CHECK_NEAR(inc.integral, 0);
 }
 
 static void test_open_loop_api(void)
@@ -1571,6 +1622,7 @@ int main(void)
     RUN_TEST(test_deinit);
     RUN_TEST(test_set_config);
     RUN_TEST(test_set_gains);
+    RUN_TEST(test_clear_integral);
     RUN_TEST(test_open_loop_api);
     RUN_TEST(test_hooks_set_clear);
 

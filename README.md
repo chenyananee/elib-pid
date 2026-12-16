@@ -4,7 +4,7 @@
 
 面向嵌入式控制的树状结构 PID 库。v4 起以 **PID 对象** 为唯一用户句柄：位置式/增量式只作为内部算法层，由 `cfg.mode` 选择；用户通过三个钩子接管预处理、算法替换和输出后处理。C99、零动态内存、无全局状态、值类型可配置（默认 `float`）。
 
-当前版本：**4.0.0**（`ELIB_PID_VERSION`）。
+当前版本：**4.1.0**（`ELIB_PID_VERSION`）。
 
 ## 特性
 
@@ -19,6 +19,7 @@
 - **开环值**：显式选择输出源后，用用户设定的开环值替代整个算法块；默认仍为闭环
 - **无输出饱和追踪**：库不记录、不传递输出饱和状态；输出限幅后由 `output` 钩子自行判断（位置式积分抗饱和 `anti_windup` 配置仍保留）
 - **简单生命周期**：`init` 全量重建，`reset` 只清运行状态；改 mode 必须重新 `init`
+- **单独清积分**：`elib_pid_clear_integral` 只清积分累加器，保留目标、输出、配置、树和钩子，适用于当前转速下切换目标而不做整机 reset
 - **静态分配**：对象和用户状态都由调用者提供；无 malloc、无全局变量
 
 ## 两层结构
@@ -416,6 +417,7 @@ typedef struct {
 | `elib_pid_reset(pid)` | 清过程数据/目标/输出有效位/输出源/开环值；保留配置、树、钩子 |
 | `elib_pid_set_config(pid, cfg)` | 全量更新非 mode 配置 |
 | `elib_pid_set_gains(pid, kp, ki, kd)` | 只更新增益 |
+| `elib_pid_clear_integral(pid)` | 只清积分累加器，不重置目标/输出/配置/树/钩子 |
 | `elib_pid_set_target(pid, target)` | 仅 root 可设；子节点返回 `NOT_ROOT` |
 | `elib_pid_set_output_source(pid, source)` | 切换输出源；源实际变化时清 `has_output` |
 | `elib_pid_set_open_loop_value(pid, value)` | 保存开环值，不切换源 |
@@ -432,10 +434,20 @@ typedef struct {
 
 错误码：`ELIB_PID_OK`、`ELIB_PID_ERR_INVALID_PARAM`、`ELIB_PID_ERR_NOT_INITIALIZED`、`ELIB_PID_ERR_NOT_READY`、`ELIB_PID_ERR_NOT_ROOT`。
 
+在当前转速下调整目标、又不想整机 `reset` 时，只需清除历史积分：
+
+```c
+elib_pid_clear_integral(&speed_pid);
+elib_pid_set_target(&speed_pid, new_rpm);
+```
+
+`set_target` 本身不会清除积分。`clear_integral` 只清除 `integral`，保留目标、`last_output`、`has_output`、配置、父子关系、钩子、输出源和开环值；导数历史、`prev_output` 等过程缓存不会被清除，需要全部复位时仍使用 `reset`。增量式没有积分累加器，此调用为无操作。
+
 ## 行为约定
 
 - 输出源变化、父关系实际变化、`init`、`reset` 会清除 `has_output`；
 - 设置目标、开环值、增益、配置、钩子不改变 `has_output`；
+- `set_target` 不清除历史积分；目标切换时使用 `clear_integral` 单独清除，避免旧积分影响新目标；
 - 已通过初始化和参数检查的 `compute` 失败（钩子、算法、父有效性）会清除 `has_output`；成功路径设置 `has_output = 1`；参数错误或未初始化错误不修改对象状态；
 - 父输出有效性只在内置算法路径判断；overwrite 和 open-loop 不受库的统一父检查；
 - 没有树级递归 `compute`，应用需按各节点自己的周期调用；

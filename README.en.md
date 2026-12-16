@@ -4,7 +4,7 @@
 
 A tree-structured PID library for embedded control. Starting with v4, the **PID object** is the only user handle: position and incremental forms exist only as the internal algorithm layer selected by `cfg.mode`; user logic is attached through three hooks for preprocessing, algorithm replacement and output post-processing. C99, zero dynamic memory, no global state, configurable value type (`float` by default).
 
-Current version: **4.0.0** (`ELIB_PID_VERSION`).
+Current version: **4.1.0** (`ELIB_PID_VERSION`).
 
 ## Features
 
@@ -19,6 +19,7 @@ Current version: **4.0.0** (`ELIB_PID_VERSION`).
 - **Open-loop value**: after explicit source selection, a user value replaces the whole algorithm block; closed-loop remains the default
 - **No output-saturation tracking**: the library neither records nor propagates output saturation; the `output` hook decides what to do (position-mode integral `anti_windup` configuration remains)
 - **Simple lifecycle**: `init` rebuilds everything, `reset` clears only runtime state; changing modes requires `init`
+- **Integral-only clear**: `elib_pid_clear_integral` clears the integral accumulator while keeping target, output, config, tree and hooks, for changing targets at the current speed without a full reset
 - **Static allocation**: objects and user state are caller supplied; no malloc, no global variables
 
 ## Two Layers
@@ -416,6 +417,7 @@ typedef struct {
 | `elib_pid_reset(pid)` | Clear process data/target/output validity/source/open-loop value; keep config/tree/hooks |
 | `elib_pid_set_config(pid, cfg)` | Full non-mode configuration update |
 | `elib_pid_set_gains(pid, kp, ki, kd)` | Update gains only |
+| `elib_pid_clear_integral(pid)` | Clear only the integral accumulator; target/output/config/tree/hooks untouched |
 | `elib_pid_set_target(pid, target)` | Root only; a child returns `NOT_ROOT` |
 | `elib_pid_set_output_source(pid, source)` | Select source; actual source change clears `has_output` |
 | `elib_pid_set_open_loop_value(pid, value)` | Store open-loop value without switching source |
@@ -432,10 +434,20 @@ typedef struct {
 
 Error codes: `ELIB_PID_OK`, `ELIB_PID_ERR_INVALID_PARAM`, `ELIB_PID_ERR_NOT_INITIALIZED`, `ELIB_PID_ERR_NOT_READY`, `ELIB_PID_ERR_NOT_ROOT`.
 
+To change the target at the current speed without resetting the whole controller, clear only the accumulated integral:
+
+```c
+elib_pid_clear_integral(&speed_pid);
+elib_pid_set_target(&speed_pid, new_rpm);
+```
+
+`set_target` itself does not clear the integral. `clear_integral` clears only `integral`; target, `last_output`, `has_output`, configuration, tree links, hooks, source and open-loop value are untouched. Derivative history, `prev_output` and other process caches are not cleared; use `reset` when a full process-state reset is required. Incremental mode has no integral accumulator, so this call is a no-op there.
+
 ## Behavior Rules
 
 - an output-source change, an actual parent change, `init` and `reset` clear `has_output`;
 - setting target, open-loop value, gains, configuration or hooks does not change `has_output`;
+- `set_target` does not clear historical integral; use `clear_integral` when changing targets so old integral does not affect the new target;
 - once argument/initialization checks pass, a failed `compute` (hook, algorithm or parent validity) clears `has_output`; a successful path sets `has_output = 1`; argument or uninitialized errors do not modify the object;
 - parent-output validity is checked only on the built-in path; overwrite and open-loop are outside the library's common parent check;
 - there is no tree-wide recursive `compute`; the application calls each node at its own period;
