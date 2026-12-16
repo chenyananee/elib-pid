@@ -258,6 +258,125 @@ elib_pid_err_t elib_pid_init(elib_pid_t *pid,
 - in open-loop mode the algorithm block and parent check are skipped, but `pre`/`output` still run and the open-loop value is clamped;
 - `reset` restores the PID source and zeroes the open-loop value.
 
+## Composite Example: Motor Speed/Current Cascade, Open-Loop Startup and Fuzzy Gain Scheduling
+
+Scenario: a speed loop (position form, 1 kHz) drives a current loop (incremental form, 20 kHz), with a target speed of **1000 rpm**.
+
+- First **1 s**: the speed loop is open-loop and emits a fixed 3 A current reference; the current inner loop remains closed-loop and tracks that reference, so the motor spins up without speed-loop intervention.
+- After 1 s: switch the speed loop output source to PID. The speed loop's `pre` hook sets gains in three bands based on the absolute speed error; the current loop continues as the closed inner loop.
+- If the current loop should also be open-loop during startup, switch `current_pid` to `ELIB_PID_OUTPUT_OPEN_LOOP` with a fixed value and switch both loops back to PID at 1 s.
+
+Illustrative gains for `|e| = |1000 - measured rpm|`:
+
+| Absolute speed error | kp | ki | kd |
+|---|---|---|---|
+| `>= 300 rpm` | 0.020 | 0.0010 | 0.0002 |
+| `100 ~ 300 rpm` | 0.012 | 0.0008 | 0.0003 |
+| `< 100 rpm` | 0.008 | 0.0006 | 0.0004 |
+
+```c
+#include "elib_pid.h"
+
+#define STARTUP_SECONDS       1.0f
+#define STARTUP_CURRENT       3.0f     /* speed-loop open-loop current reference */
+#define TARGET_RPM            1000.0f
+#define SPEED_ERROR_HIGH      300.0f
+#define SPEED_ERROR_MID       100.0f
+#define SPEED_LOOP_DECIMATION 20u      /* 20 kHz current / 1 kHz speed */
+
+static elib_pid_t speed_pid = ELIB_PID_INITIALIZER;
+static elib_pid_t current_pid = ELIB_PID_INITIALIZER;
+static unsigned int s_speed_div;
+static int s_speed_closed;
+
+/* speed pre hook: three-band fuzzy gain scheduling before the speed PID */
+static elib_pid_err_t fuzzy_speed_pre(elib_pid_t *pid,
+                                      elib_pid_val_t setpoint,
+                                      elib_pid_val_t measurement)
+{
+    elib_pid_val_t error = setpoint - measurement;
+    elib_pid_val_t abs_error = (error < 0.0f) ? -error : error;
+
+    if (abs_error >= SPEED_ERROR_HIGH) {
+        return elib_pid_set_gains(pid, 0.020f, 0.0010f, 0.0002f);
+    }
+    if (abs_error >= SPEED_ERROR_MID) {
+        return elib_pid_set_gains(pid, 0.012f, 0.0008f, 0.0003f);
+    }
+    return elib_pid_set_gains(pid, 0.008f, 0.0006f, 0.0004f);
+}
+
+extern elib_pid_val_t now_seconds(void);
+extern elib_pid_val_t read_speed_rpm(void);
+extern elib_pid_val_t read_phase_current(void);
+
+void motor_init(void)
+{
+    elib_pid_config_t speed_cfg = {
+        .mode = ELIB_PID_MODE_POSITION,
+        .kp = 0.012f, .ki = 0.0008f, .kd = 0.0003f,
+        .dt = 0.001f,                        /* 1 kHz speed loop */
+        .dead_zone = 2.0f,
+        .out_min = -20.0f, .out_max = 20.0f, /* current reference in A */
+        .integral_min = -10000.0f, .integral_max = 10000.0f,
+        .integral_sep_threshold = 300.0f,
+    };
+    elib_pid_config_t current_cfg = {
+        .mode = ELIB_PID_MODE_INCREMENTAL,
+        .kp = 2.0f, .ki = 200.0f, .kd = 0.0f,
+        .dt = 0.00005f,                      /* 20 kHz current loop */
+        .dead_zone = 0.02f,
+        .out_min = -24.0f, .out_max = 24.0f, /* voltage/PWM command */
+        .delta_min = -0.5f, .delta_max = 0.5f,
+        .d_on_meas = 1,
+    };
+    elib_pid_hooks_t speed_hooks = {
+        .pre = fuzzy_speed_pre,
+    };
+
+    elib_pid_init(&speed_pid, &speed_cfg, NULL);
+    elib_pid_init(&current_pid, &current_cfg, &speed_pid);
+    elib_pid_set_target(&speed_pid, TARGET_RPM);
+    elib_pid_set_hooks(&speed_pid, &speed_hooks);   /* init cleared hooks */
+
+    /* first 1 s: speed loop open-loop, current loop remains PID closed-loop */
+    elib_pid_set_open_loop_value(&speed_pid, STARTUP_CURRENT);
+    elib_pid_set_output_source(&speed_pid, ELIB_PID_OUTPUT_OPEN_LOOP);
+
+    s_speed_div = 0u;
+    s_speed_closed = 0;
+}
+
+/* call from the 20 kHz current-loop task/ISR; speed loop runs every 20 calls */
+void motor_task(void)
+{
+    if ((s_speed_div % SPEED_LOOP_DECIMATION) == 0u) {
+        if (!s_speed_closed && now_seconds() >= STARTUP_SECONDS) {
+            /* close the speed loop; this task then computes speed, then current */
+            (void)elib_pid_set_output_source(&speed_pid,
+                                             ELIB_PID_OUTPUT_PID);
+            s_speed_closed = 1;
+        }
+
+        elib_pid_val_t current_ref;
+        (void)elib_pid_compute(&speed_pid, read_speed_rpm(),
+                               &current_ref);
+    }
+    ++s_speed_div;
+
+    elib_pid_val_t pwm;
+    (void)elib_pid_compute(&current_pid, read_phase_current(), &pwm);
+}
+```
+
+Notes:
+
+- `motor_task` runs at 20 kHz; the speed loop runs every 20 calls (1 kHz), matching each node's `dt`;
+- the 1 s transition is handled inside the same task: switch the speed source, compute the speed loop, then compute the current loop, so the inner loop never observes an unready parent;
+- during startup the `pre` hook still runs and writes gains, but the speed algorithm block is masked by the open-loop source; gains take effect only after the switch to PID; fuzzy scheduling is shown on the speed loop and the same pre-hook pattern can be used on the current loop;
+- the fuzzy gains are set with `elib_pid_set_gains` inside the speed `pre` hook before the speed algorithm; gains are not reset with the controller state;
+- the example omits sampling, PWM output, fault protection and error handling; tune the gains, `dt`, limits and startup current for the actual motor.
+
 ## Configuration and Validation
 
 ```c

@@ -258,6 +258,125 @@ elib_pid_err_t elib_pid_init(elib_pid_t *pid,
 - 开环模式下跳过算法块和父输出检查，但 `pre`/`output` 仍执行，开环值仍受限幅；
 - `reset` 会把输出源恢复为 PID，并把开环值清零。
 
+## 复合用例：电机双环、开环起转与模糊调参
+
+场景：速度环（位置式，1 kHz）作为外环，电流环（增量式，20 kHz）作为内环，目标转速 **1000 rpm**。
+
+- 前 **1 s**：速度环开环，固定输出 3 A 电流给定；电流内环保持闭环，把实际电流跟到该给定，电机在速度环不介入的情况下起转。
+- 1 s 后：速度环输出源切到 PID；速度环的 `pre` 钩子按转速误差绝对值分 3 档设置增益，电流环继续作为内环闭环运行。
+- 如果希望启动阶段连电流环也开环，把 `current_pid` 的输出源同样切到 `ELIB_PID_OUTPUT_OPEN_LOOP` 并设定固定值，1 s 后与速度环一起切回 PID 即可。
+
+转速误差 `|e| = |1000 - 实际转速|` 的 3 档示意参数：
+
+| 转速绝对误差 | kp | ki | kd |
+|---|---|---|---|
+| `>= 300 rpm` | 0.020 | 0.0010 | 0.0002 |
+| `100 ~ 300 rpm` | 0.012 | 0.0008 | 0.0003 |
+| `< 100 rpm` | 0.008 | 0.0006 | 0.0004 |
+
+```c
+#include "elib_pid.h"
+
+#define STARTUP_SECONDS       1.0f
+#define STARTUP_CURRENT       3.0f     /* 启动阶段速度环的开环电流给定 */
+#define TARGET_RPM            1000.0f
+#define SPEED_ERROR_HIGH      300.0f
+#define SPEED_ERROR_MID       100.0f
+#define SPEED_LOOP_DECIMATION 20u      /* 20 kHz 电流环 / 1 kHz 速度环 */
+
+static elib_pid_t speed_pid = ELIB_PID_INITIALIZER;
+static elib_pid_t current_pid = ELIB_PID_INITIALIZER;
+static unsigned int s_speed_div;
+static int s_speed_closed;
+
+/* 速度环 pre 钩子：在速度 PID 运算前按绝对误差做三档模糊调参 */
+static elib_pid_err_t fuzzy_speed_pre(elib_pid_t *pid,
+                                      elib_pid_val_t setpoint,
+                                      elib_pid_val_t measurement)
+{
+    elib_pid_val_t error = setpoint - measurement;
+    elib_pid_val_t abs_error = (error < 0.0f) ? -error : error;
+
+    if (abs_error >= SPEED_ERROR_HIGH) {
+        return elib_pid_set_gains(pid, 0.020f, 0.0010f, 0.0002f);
+    }
+    if (abs_error >= SPEED_ERROR_MID) {
+        return elib_pid_set_gains(pid, 0.012f, 0.0008f, 0.0003f);
+    }
+    return elib_pid_set_gains(pid, 0.008f, 0.0006f, 0.0004f);
+}
+
+extern elib_pid_val_t now_seconds(void);
+extern elib_pid_val_t read_speed_rpm(void);
+extern elib_pid_val_t read_phase_current(void);
+
+void motor_init(void)
+{
+    elib_pid_config_t speed_cfg = {
+        .mode = ELIB_PID_MODE_POSITION,
+        .kp = 0.012f, .ki = 0.0008f, .kd = 0.0003f,
+        .dt = 0.001f,                       /* 1 kHz 速度环 */
+        .dead_zone = 2.0f,
+        .out_min = -20.0f, .out_max = 20.0f, /* 输出是电流给定 A */
+        .integral_min = -10000.0f, .integral_max = 10000.0f,
+        .integral_sep_threshold = 300.0f,
+    };
+    elib_pid_config_t current_cfg = {
+        .mode = ELIB_PID_MODE_INCREMENTAL,
+        .kp = 2.0f, .ki = 200.0f, .kd = 0.0f,
+        .dt = 0.00005f,                    /* 20 kHz 电流环 */
+        .dead_zone = 0.02f,
+        .out_min = -24.0f, .out_max = 24.0f, /* 输出是电压/PWM 指令 */
+        .delta_min = -0.5f, .delta_max = 0.5f,
+        .d_on_meas = 1,
+    };
+    elib_pid_hooks_t speed_hooks = {
+        .pre = fuzzy_speed_pre,
+    };
+
+    elib_pid_init(&speed_pid, &speed_cfg, NULL);
+    elib_pid_init(&current_pid, &current_cfg, &speed_pid);
+    elib_pid_set_target(&speed_pid, TARGET_RPM);
+    elib_pid_set_hooks(&speed_pid, &speed_hooks);   /* init 会清钩子，必须之后设置 */
+
+    /* 前 1 s 速度环开环：输出固定电流给定；电流内环仍为默认的 PID 闭环 */
+    elib_pid_set_open_loop_value(&speed_pid, STARTUP_CURRENT);
+    elib_pid_set_output_source(&speed_pid, ELIB_PID_OUTPUT_OPEN_LOOP);
+
+    s_speed_div = 0u;
+    s_speed_closed = 0;
+}
+
+/* 在 20 kHz 电流环任务/中断中调用；速度环每 20 次执行一次 */
+void motor_task(void)
+{
+    if ((s_speed_div % SPEED_LOOP_DECIMATION) == 0u) {
+        if (!s_speed_closed && now_seconds() >= STARTUP_SECONDS) {
+            /* 速度环闭环；本任务随后先算速度环，再算电流环 */
+            (void)elib_pid_set_output_source(&speed_pid,
+                                             ELIB_PID_OUTPUT_PID);
+            s_speed_closed = 1;
+        }
+
+        elib_pid_val_t current_ref;
+        (void)elib_pid_compute(&speed_pid, read_speed_rpm(),
+                               &current_ref);
+    }
+    ++s_speed_div;
+
+    elib_pid_val_t pwm;
+    (void)elib_pid_compute(&current_pid, read_phase_current(), &pwm);
+}
+```
+
+说明：
+
+- `motor_task` 以 20 kHz 执行，速度环每 20 次执行一次（1 kHz），符合两个节点各自的 `dt`；
+- 1 s 切换在同一个任务内完成：先切速度环源并计算速度环，再计算电流环，电流内环不会看到未就绪的父输出；
+- 启动阶段 `pre` 钩子仍会执行并写增益，但速度算法块被开环源屏蔽；1 s 切到 PID 后才实际参与运算；模糊调度放在速度环，也可用同样的 pre 钩子放到电流环；
+- 模糊增益设置在速度环 `pre` 钩子中调用 `elib_pid_set_gains`，不重置 PID 状态，且发生在速度算法之前；
+- 示例省略采样、PWM 输出、故障保护以及错误返回处理；增益、`dt`、限幅和启动电流都应按实际电机整定。
+
 ## 配置与校验
 
 ```c
