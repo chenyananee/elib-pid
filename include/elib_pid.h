@@ -1,25 +1,26 @@
-/* elib_pid.h - tree-structured PID controller
+/* elib_pid.h - object-oriented PID controller with internal algorithm ops
  *
- * Design rules:
- *  - A PID controller is one node of a control forest. A single PID is just a
- *    root node with no parent/children. A serial cascade attaches a child to
- *    its upstream parent; the parent's last_output becomes the child's
- *    setpoint. A parent may have several children (parallel inner loops); its
- *    output is broadcast to all of them.
- *  - There is no tree-wide compute. The application calls compute on each node
- *    at its own rate and passes that node's own measurement. Every node keeps
- *    its own dt. The library has no timer and no scheduler.
- *  - Zero dynamic memory and no global state: nodes, configurations and user
- *    state are statically allocated by the caller.
- *  - The base node (elib_ctrl_node_t) is generic: arbitrary user algorithms can
- *    occupy tree positions through a compute callback. This library implements
- *    only PID (position and incremental); fuzzy/feedforward algorithms stay in
- *    user code.
- *  - A PID node outputs either its PID result or a persistent user supplied
- *    alternate value (feedforward/open-loop), selected at runtime.
- *  - A child that consumes the parent setpoint requires a valid parent output
- *    (parent->has_output). Clearing requires_parent opts out; PID feedforward
- *    mode clears it automatically.
+ * Design:
+ *  - elib_pid_t is the only user handle. All public operations take the object;
+ *    the internal tree links, algorithm ops and algorithm cache are fields of
+ *    the object. Users/hooks may inspect and modify public fields.
+ *  - Position and incremental forms are internal algorithm layers selected by
+ *    cfg.mode at init. They are not exposed as separate APIs.
+ *  - A single PID is a root object. init() may attach a parent; set_parent() and
+ *    detach() change the tree later. A parent output becomes the child setpoint.
+ *  - User logic is attached through three optional hooks:
+ *      pre       - runs first, before algorithm selection/parent checks
+ *      overwrite - replaces the built-in algorithm block
+ *      output    - runs after the common output clamp, may modify the result
+ *    Hooks receive the complete elib_pid_t handle. There is no userdata/ctx.
+ *  - The library has no saturation tracking or propagation. Hooks can inspect
+ *    output/config limits and decide what to do.
+ *  - Zero dynamic memory and no global state; objects are caller supplied.
+ *
+ * The object must be zero-initialized (use ELIB_PID_INITIALIZER) before its
+ * first init. A previously initialized object may be initialized again; this
+ * lets init() release old tree links. init() failure never changes the old
+ * object or tree.
  */
 #ifndef ELIB_PID_H
 #define ELIB_PID_H
@@ -31,11 +32,9 @@
 extern "C" {
 #endif
 
-#define ELIB_PID_VERSION "3.1.0"
+#define ELIB_PID_VERSION "4.0.0"
+#define ELIB_PID_INITIALIZER {0}
 
-/* Auto-completes when undefined to float. Override with -D for another type
- * (fixed point, double, ...) supporting the four basic arithmetic operations
- * and comparisons. */
 #ifndef ELIB_PID_VAL_T
 #define ELIB_PID_VAL_T float
 #endif
@@ -44,26 +43,20 @@ typedef ELIB_PID_VAL_T elib_pid_val_t;
 
 typedef enum {
     ELIB_PID_OK = 0,
-    ELIB_PID_ERR_INVALID_PARAM,   /* bad argument or rejected configuration */
-    ELIB_PID_ERR_NOT_INITIALIZED, /* controller/node not initialized */
-    ELIB_PID_ERR_NOT_READY,       /* parent has no valid output yet */
-    ELIB_PID_ERR_NOT_ROOT         /* setpoint set on an attached node */
+    ELIB_PID_ERR_INVALID_PARAM,
+    ELIB_PID_ERR_NOT_INITIALIZED,
+    ELIB_PID_ERR_NOT_READY,
+    ELIB_PID_ERR_NOT_ROOT
 } elib_pid_err_t;
 
-/* ---- derivative filter callback (incomplete differentiation) ----
- *
- * Receives the raw derivative (before kd multiplication), the control period
- * and the user context; returns the filtered value. Called once per step while
- * kd != 0 and history exists (never on the seeding step). NULL = no filter. */
 typedef elib_pid_val_t (*elib_pid_d_filter_fn)(elib_pid_val_t raw_d,
                                                elib_pid_val_t dt,
                                                void *user_ctx);
 
 /* Position-mode anti-windup bits (combinable; unknown bits are rejected). */
 typedef enum {
-    ELIB_PID_AW_CLAMP     = (1 << 0),  /* clamp the integral */
-    ELIB_PID_AW_CONDITION = (1 << 1)   /* roll back integration when the
-                                            unclamped output is out of range */
+    ELIB_PID_AW_CLAMP     = (1 << 0),
+    ELIB_PID_AW_CONDITION = (1 << 1)
 } elib_pid_anti_windup_t;
 
 #define ELIB_PID_AW_MASK \
@@ -74,29 +67,25 @@ typedef enum {
     ELIB_PID_MODE_INCREMENTAL = 1
 } elib_pid_mode_t;
 
-/* Shared PID configuration. It is copied into the controller at init and on
- * set_config; the mode is fixed after init and cannot be changed at runtime.
+/* Shared PID configuration. cfg.mode chooses the internal algorithm at init
+ * and is fixed afterwards: set_config() refuses a mode change; change modes by
+ * reinitializing the object.
  *
- * Always validated:
- *  - mode is one of the two modes; dt > 0; out_min < out_max; dead_zone >= 0;
- *    anti_windup only contains defined bits.
- * Position mode also validates: integral_min < integral_max;
- * integral_sep_threshold >= 0. delta limits are ignored.
- * Incremental mode also validates: delta_min <= delta_max; delta_min and
- * delta_max must not both be zero. Integral fields are ignored.
- *
- * The delta fields reject the silent zero-output trap: clamp(delta,0,0) would
- * freeze the controller forever. To disable the rate limit use explicit large
- * values. */
+ * Common validation: mode valid, dt > 0, out_min < out_max, dead_zone >= 0,
+ * anti_windup contains only defined bits.
+ * Position also validates: integral_min < integral_max,
+ * integral_sep_threshold >= 0. Incremental fields are ignored.
+ * Incremental also validates: delta_min <= delta_max and not both zero.
+ * Position fields are ignored. */
 typedef struct {
     elib_pid_mode_t mode;
 
     elib_pid_val_t kp;
     elib_pid_val_t ki;
     elib_pid_val_t kd;
-    elib_pid_val_t dt;                  /* actual control period, > 0 */
+    elib_pid_val_t dt;
 
-    elib_pid_val_t dead_zone;           /* symmetric gate, >= 0; 0 disables */
+    elib_pid_val_t dead_zone;
     elib_pid_val_t out_min;
     elib_pid_val_t out_max;
 
@@ -107,169 +96,158 @@ typedef struct {
     /* position mode */
     elib_pid_val_t integral_min;
     elib_pid_val_t integral_max;
-    elib_pid_val_t integral_sep_threshold; /* 0 = no separation */
+    elib_pid_val_t integral_sep_threshold;
     uint8_t        anti_windup;
 
-    uint8_t        d_on_meas;           /* nonzero: D on measurement */
-    elib_pid_d_filter_fn d_filter_fn;   /* NULL = no filter */
+    uint8_t        d_on_meas;
+    elib_pid_d_filter_fn d_filter_fn;
     void          *d_filter_ctx;
 } elib_pid_config_t;
 
-/* ================================================================
- * Generic control node
- * ================================================================ */
+typedef enum {
+    ELIB_PID_OUTPUT_PID = 0,       /* default: closed-loop algorithm */
+    ELIB_PID_OUTPUT_OPEN_LOOP = 1  /* bypass algorithm block with a value */
+} elib_pid_output_source_t;
 
-typedef struct elib_ctrl_node elib_ctrl_node_t;
+/* Forward declarations for the self-referential object and its private ops. */
+typedef struct elib_pid elib_pid_t;
+struct elib_pid_ops;
 
-/* User/PID compute implementation. setpoint is the effective setpoint
- * (parent->last_output for a child, node->setpoint for a root). The callback
- * must write *output on success and may set node->saturated. */
-typedef elib_pid_err_t (*elib_ctrl_compute_fn)(
-    elib_ctrl_node_t *node,
+/* Hook signatures. Every hook receives the complete PID handle and may read or
+ * write its public fields. setpoint is the candidate effective setpoint at the
+ * time the hook is called; it does not imply that the parent output is valid.
+ * All hooks return ELIB_PID_OK or an error that aborts the current compute.
+ * There is no hook context/userdata field. */
+typedef elib_pid_err_t (*elib_pid_pre_hook_fn)(
+    elib_pid_t *pid,
+    elib_pid_val_t setpoint,
+    elib_pid_val_t measurement);
+
+typedef elib_pid_err_t (*elib_pid_overwrite_hook_fn)(
+    elib_pid_t *pid,
     elib_pid_val_t setpoint,
     elib_pid_val_t measurement,
     elib_pid_val_t *output);
 
-/* One node of the control forest. All storage is caller supplied.
- *
- * Fields maintained by the library: setpoint (via set_setpoint),
- * last_output, saturated, has_output, requires_parent (except that custom
- * nodes may clear it), parent/first_child/next_sibling.
- * ctx belongs to the implementation: a PID node points it at its elib_pid_t;
- * a user node can use it for its own state. */
-struct elib_ctrl_node {
-    elib_pid_val_t setpoint;       /* root only: external setpoint */
-    elib_pid_val_t last_output;    /* last successful compute result */
-    int8_t         saturated;      /* -1 low clamp, 0 none, +1 high clamp */
-    uint8_t        has_output;     /* last compute succeeded */
-    uint8_t        requires_parent;/* 1: parent must have valid output */
-    elib_ctrl_node_t *parent;
-    elib_ctrl_node_t *first_child;
-    elib_ctrl_node_t *next_sibling;
-    elib_ctrl_compute_fn compute;  /* NULL until initialized */
-    void *ctx;
-};
+typedef elib_pid_err_t (*elib_pid_output_hook_fn)(
+    elib_pid_t *pid,
+    elib_pid_val_t setpoint,
+    elib_pid_val_t measurement,
+    elib_pid_val_t *output);
 
-/* Initialize a generic node: clears all fields, sets compute/ctx and
- * requires_parent = 1. A node must be initialized before attach.
- * Returns INVALID_PARAM for NULL node/compute. */
-elib_pid_err_t elib_ctrl_init(elib_ctrl_node_t *node,
-                              elib_ctrl_compute_fn compute,
-                              void *ctx);
+typedef struct {
+    elib_pid_pre_hook_fn pre;
+    elib_pid_overwrite_hook_fn overwrite;
+    elib_pid_output_hook_fn output;
+} elib_pid_hooks_t;
 
-/* Attach child below parent as the last child. Rejects NULL/self/already
- * attached/cycle and nodes without compute. Does not compute or reset states;
- * the new setpoint source takes effect on the next child compute. */
-elib_pid_err_t elib_ctrl_attach(elib_ctrl_node_t *parent,
-                                elib_ctrl_node_t *child);
+/* One PID object. Fields are public so hooks can inspect/modify them; the
+ * library maintains the tree links, output validity, source and cache fields.
+ * magic/initialized are implementation guards. There is no userdata field. */
+struct elib_pid {
+    uint32_t magic;             /* implementation guard */
+    uint8_t  initialized;
+    uint8_t  has_output;        /* set only after a successful compute */
+    uint8_t  first_step;
 
-/* Detach child from its parent; the child becomes a root. No-op for a root.
- * The child keeps its own children. */
-elib_pid_err_t elib_ctrl_detach(elib_ctrl_node_t *child);
+    elib_pid_output_source_t source;
+    elib_pid_val_t setpoint;    /* external target, used when root */
+    elib_pid_val_t last_output;
+    elib_pid_val_t open_loop_value;
 
-/* Remove node from the tree while keeping its children in place: the node's
- * children are re-parented to the node's parent (or become roots when the node
- * was a root), and the node becomes a leaf root. No state is reset. */
-elib_pid_err_t elib_ctrl_splice_out(elib_ctrl_node_t *node);
+    elib_pid_t *parent;
+    elib_pid_t *first_child;
+    elib_pid_t *next_sibling;
 
-/* Set the external setpoint of a root node. Returns NOT_ROOT when the node has
- * a parent; a root's setpoint may be 0. */
-elib_pid_err_t elib_ctrl_set_setpoint(elib_ctrl_node_t *node,
-                                      elib_pid_val_t sp);
-
-/* Run one step of the node. Resolves setpoint (parent output or own), enforces
- * parent validity when requires_parent != 0, invokes node->compute, stores
- * last_output and sets/clears has_output. On any error has_output is cleared.
- * has_output is set only by a successful compute. */
-elib_pid_err_t elib_ctrl_compute(elib_ctrl_node_t *node,
-                                 elib_pid_val_t measurement,
-                                 elib_pid_val_t *output);
-
-/* ================================================================
- * PID node
- * ================================================================ */
-
-typedef enum {
-    ELIB_PID_OUTPUT_PID = 0,          /* default: PID result */
-    ELIB_PID_OUTPUT_FEEDFORWARD = 1   /* alternate value, PID skipped */
-} elib_pid_output_source_t;
-
-/* A unified PID controller. The node member is the tree handle: use
- * &pid.node for elib_ctrl_* operations. kp/ki/kd are shared by both modes. */
-typedef struct elib_pid {
-    elib_ctrl_node_t node;
-
+    const struct elib_pid_ops *ops;   /* internal algorithm table */
     elib_pid_config_t cfg;
+    elib_pid_hooks_t hooks;
 
-    /* position state */
+    /* algorithm cache; public to hooks/overwrite implementations */
     elib_pid_val_t integral;
-
-    /* shared/incremental history */
     elib_pid_val_t prev_error;
     elib_pid_val_t prev2_error;
     elib_pid_val_t prev_measurement;
     elib_pid_val_t prev2_measurement;
     elib_pid_val_t prev_output;
+};
 
-    /* feedforward/open-loop output */
-    elib_pid_val_t feedforward;
+/* Initialize an object. parent == NULL creates a root; otherwise the object is
+ * attached as the last child of parent. Success clears all object content
+ * (config, cache, target, output, source, open-loop value, hooks). Any old
+ * children become roots and lose output validity; an old parent link is removed.
+ * All validation happens before mutation: on error the old object/tree is
+ * unchanged. init is not intended for runtime use; reset clears state without
+ * changing configuration or topology. */
+elib_pid_err_t elib_pid_init(elib_pid_t *pid,
+                             const elib_pid_config_t *cfg,
+                             elib_pid_t *parent);
 
-    uint8_t initialized;
-    uint8_t first_step;
-    elib_pid_output_source_t source;
-} elib_pid_t;
-
-/* Initialize a PID node. Validates cfg completely; mode is fixed afterwards.
- * Clears all PID/feedforward state and selects the PID output source.
- * The node must not be linked yet. */
-elib_pid_err_t elib_pid_init(elib_pid_t *pid, const elib_pid_config_t *cfg);
-
-/* Mark the PID uninitialized; tree links are not changed. */
+/* Invalidate the object; tree links and hooks are left untouched. Reuse needs
+ * init(). */
 void elib_pid_deinit(elib_pid_t *pid);
 
-/* Reset PID internal state (integral, derivative history, incremental output,
- * seeding step) and clear the node output validity. Keeps configuration,
- * feedforward value and output source. */
+/* Clear PID process data, target, last_output, has_output, restore the PID
+ * output source and zero the open-loop value. Configuration, mode, parent,
+ * children and hooks are preserved. Algorithm cache fields are cleared. */
 elib_pid_err_t elib_pid_reset(elib_pid_t *pid);
 
-/* Replace the full configuration. Validates it; refuses a mode change.
- * Does not reset PID state, feedforward value or output source. */
+/* Replace the full configuration. Validates it and rejects a mode change.
+ * Does not reset process data, hooks, target, source or open-loop value. */
 elib_pid_err_t elib_pid_set_config(elib_pid_t *pid,
                                    const elib_pid_config_t *cfg);
 
-/* Update only kp/ki/kd (no other field). Does not reset state. */
+/* Update kp/ki/kd only. */
 elib_pid_err_t elib_pid_set_gains(elib_pid_t *pid,
                                   elib_pid_val_t kp,
                                   elib_pid_val_t ki,
                                   elib_pid_val_t kd);
 
-/* Store the persistent alternate output value. It is used only while the
- * output source is ELIB_PID_OUTPUT_FEEDFORWARD; setting it does not change the
- * source. The value is not cleared by compute/reset/config updates. */
-elib_pid_err_t elib_pid_set_feedforward(elib_pid_t *pid,
-                                        elib_pid_val_t feedforward);
+/* Set the root target. A node with a parent returns NOT_ROOT. */
+elib_pid_err_t elib_pid_set_target(elib_pid_t *pid, elib_pid_val_t target);
 
-/* Select PID or alternate output. In feedforward mode compute outputs
- * clamp(feedforward, out_min, out_max), skips P/I/D (PID state is frozen) and
- * ignores the parent setpoint requirement. Switching source clears the node's
- * has_output until the next successful compute. */
+/* Select the output source. Changing the source clears has_output; setting the
+ * source to the same value is a no-op. */
 elib_pid_err_t elib_pid_set_output_source(elib_pid_t *pid,
                                           elib_pid_output_source_t source);
 
-/* Run one PID step. In PID mode a child needs a parent with has_output;
- * returns NOT_READY otherwise (and clears has_output). In feedforward mode the
- * parent is not required and PID state is untouched. */
+/* Store the persistent open-loop value. Does not change the output source. */
+elib_pid_err_t elib_pid_set_open_loop_value(elib_pid_t *pid,
+                                            elib_pid_val_t value);
+
+/* Change the parent at runtime. parent == NULL makes the object a root.
+ * Children move with the object. The object is moved from any old parent; the
+ * actual parent change clears has_output. Rejects self/descendant parents.
+ * Config, target, algorithm cache and hooks are preserved. */
+elib_pid_err_t elib_pid_set_parent(elib_pid_t *pid, elib_pid_t *parent);
+
+/* Remove the object from its parent (make it a root). Children move with it.
+ * Clears has_output when a parent link was actually removed. */
+elib_pid_err_t elib_pid_detach(elib_pid_t *pid);
+
+/* Install/clear hooks. NULL clears all three; a NULL member disables only that
+ * hook. Hooks survive reset() but are cleared by init(). */
+elib_pid_err_t elib_pid_set_hooks(elib_pid_t *pid,
+                                  const elib_pid_hooks_t *hooks);
+
+/* Run one step.
+ *
+ * Order:
+ *   1. pre hook (if set), before parent validation/algorithm selection;
+ *   2. open-loop source: skip the whole algorithm block and use the open-loop
+ *      value; no parent check;
+ *   3. otherwise, overwrite hook (if set) replaces the algorithm block, with no
+ *      library parent check; otherwise the built-in algorithm checks parent
+ *      output validity and fails with NOT_READY when invalid;
+ *   4. clamp the successful result to cfg.out_min/out_max;
+ *   5. output hook (if set) sees the clamped result and may modify it; no
+ *      further clamping is done;
+ *   6. store final output and mark has_output.
+ * Any non-OK hook/algorithm result clears has_output and stops subsequent steps.
+ */
 elib_pid_err_t elib_pid_compute(elib_pid_t *pid,
                                 elib_pid_val_t measurement,
                                 elib_pid_val_t *output);
-
-/* PID-handle convenience wrappers for the generic node operations. They only
- * cover PID-to-PID tree operations and internally pass &pid->node to
- * elib_ctrl_*. Mixed PID/custom-node trees still use elib_ctrl_* directly. */
-elib_pid_err_t elib_pid_set_setpoint(elib_pid_t *pid, elib_pid_val_t sp);
-elib_pid_err_t elib_pid_attach(elib_pid_t *parent, elib_pid_t *child);
-elib_pid_err_t elib_pid_detach(elib_pid_t *pid);
-elib_pid_err_t elib_pid_splice_out(elib_pid_t *pid);
 
 #ifdef __cplusplus
 }
